@@ -83,7 +83,7 @@ in float32      = 15 × 3,857 × 151,936 × 4 B ≈ 35 GB
 after compression = 15 ×   137 × 151,936 × 4 B ≈ 1.25 GB</pre>
 <p>That is the right size to explain the gap. I have not confirmed that this is what happened in the paper's runs: it does not state the precision used or how the forward pass was written, and at half precision the same tensor would be half as large. What the arithmetic does show is that one ordinary implementation choice can outweigh the KV cache more than ten times over.</p>
 <p>One more caveat on my own numbers: they use the full 3,840-token case. The paper measures memory on MMVU, where its Table 4 gives an average of about 2,365 visual tokens per sample at 64 frames, so its real batches may have been smaller than my worst case.</p>
-<blockquote><p><strong>Why this matters when you read a memory number.</strong> A serving engine such as vLLM computes scores for the last position only, so this tensor all but disappears at any input length. A memory saving measured with a plain forward pass can therefore be much larger than the saving you would see in production, where the costs that truly scale with tokens are the KV cache and attention itself. Always ask how the number was measured.</p></blockquote>
+<blockquote><p><strong>Why this matters when you read a memory number.</strong> A serving engine such as vLLM computes scores for the last position only, so this tensor all but disappears at any input length. A memory saving measured with a plain forward pass can therefore be much larger than the saving you would see in production, where the costs that truly scale with tokens are the KV cache and attention itself. Always ask how the number was measured. The appendix at the end of this post walks through this step by step.</p></blockquote>
 <h3>Three levers</h3>
 <p>Everything that scales with tokens fits one line:</p>
 <pre>token memory = tokens × bytes per token × batch − waste</pre>
@@ -103,6 +103,44 @@ after compression = 15 ×   137 × 151,936 × 4 B ≈ 1.25 GB</pre>
 </ol>
 <h2>What comes next</h2>
 <p>You can now say where the time goes (prefill grows with the video, decode with the answer) and what each token costs in memory. Part 3 turns to the method that removes the tokens: how MARC merges them, and what the paper leaves unstated.</p>
+<h2>Appendix: where the 35 GB comes from, step by step</h2>
+<p>The puzzle section moves quickly. This appendix takes the same idea one step at a time.</p>
+<h3>1. One pass produces one new token</h3>
+<p>The scores at any position are the model's guess for the token that comes <em>after</em> that position. Take a short input:</p>
+<pre>input:   The   capital   of   France   is   →  ?
+
+scores at "The"       guess what follows "The"       already known: "capital"
+scores at "capital"   guess what follows "capital"   already known: "of"
+scores at "of"        guess what follows "of"        already known: "France"
+scores at "France"    guess what follows "France"    already known: "is"
+scores at "is"        guess what follows "is"        unknown: this is the one we want</pre>
+<p>For every position except the last, the next token is already sitting in the input, so guessing it is pointless. Only the last position predicts something new.</p>
+<h3>2. Why a plain forward pass computes all of them anyway</h3>
+<p>Because the same code is used for training. In training every position is graded: the guess at "The" is compared with "capital", the guess at "capital" with "of", and so on, so all the rows are needed. A script that reuses that forward pass for inference computes every row and throws away all but the last.</p>
+<h3>3. Where in the pipeline it happens</h3>
+<p>It happens in prefill, not in decode. A decode step handles one new token, so there is only one row of scores to compute. In prefill all the input tokens go through together, and the difference is one step at the very end:</p>
+<pre>PREFILL, batch of 15
+
+3,857 tokens
+     |
+36 layers, all tokens in parallel            required, every engine does this
+     |
+3,857 hidden states × 2,048 numbers          small: about 0.24 GB
+     |
+turn hidden states into vocabulary scores    the difference is here
+     |
+     |-- plain forward pass : all 3,857 rows × 151,936 scores   about 35 GB
+     `-- serving engine     : the last row only × 151,936       about 0.009 GB</pre>
+<p>The blow-up comes from the width. A hidden state is 2,048 numbers; a row of scores is 151,936 numbers, about 74 times wider. Processing the tokens in parallel is not the waste. Turning every one of them into scores is.</p>
+<h3>4. The four cases</h3>
+<p>The size of the scores tensor alone, at batch 15, in float32:</p>
+<pre>                                   no compression   compressed   saved
+plain forward pass (every row)          35 GB         1.25 GB    about 34 GB
+serving engine (last row only)        0.009 GB       0.009 GB    nothing</pre>
+<p>The bottom row is 15 × 1 × 151,936 × 4 bytes. The number of input tokens does not appear in it, so compression cannot change it.</p>
+<p>The same compression method therefore "saves 34 GB" in the first setup and nothing in the second. The saving in the first row is real, but it comes from removing a cost that a production system would not have had. In production, the memory that fewer tokens truly save is the KV cache: about 2 GB at this batch size.</p>
+<h3>5. What is established and what is not</h3>
+<p>Established: the paper's totals (41.63 GB and 11.48 GB), the KV cache arithmetic, and the size this tensor has when it is computed in full. Not established: that the paper's runs computed it in full. The paper does not say, so this is the most likely explanation and not a confirmed one.</p>
 </article>
 </body>
 </html>
