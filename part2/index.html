@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What video tokens cost: prefill, decode and the KV cache</title>
+<meta name="description" content="Where the time and memory go when a vision-language model reads a video: prefill, decode and the KV cache, worked through on a toy model and on Qwen2.5-VL. Part 2 of a series on video token compression.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>What video tokens cost: prefill, decode and the KV cache</h1>
+<p class="sub">Part 1 counted the tokens: a 64-second clip is 3,840 of them. This part follows them into the language model to see what each one costs in time and in memory, using a model small enough to draw in full.</p>
+<p><em>Part 2 of a series on video token compression. <a href="../part1/">Part 1</a> covers the token arithmetic used here. The worked example uses Qwen2.5-VL-3B with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
+<h2>The LLM has one door: a sequence</h2>
+<p>The LLM cannot be handed "a video and a question". It accepts exactly one thing: a sequence of 2,048-wide vectors, in order. So the processor assembles everything into one line, with special marker tokens telling the model where vision begins and ends:</p>
+<figure><img src="img/fig01.png" alt="figure" width="788" height="209"></figure>
+<p>Inside the sequence, a visual token and a text token are the same kind of object: a 2,048-number vector. The model has no "image mode". Everything that follows — correlation included — is one mechanism applied to one mixed sequence.</p>
+<h2>What the LLM does: predict the next token, repeatedly</h2>
+<p>The LLM's entire job, at every position, is: <em>given everything so far, score every word in the vocabulary as the next token</em>. Qwen's vocabulary has 151,936 entries. The answer is generated one token at a time; each new token is appended and the loop runs again.</p>
+<pre>pass 1 (prefill):  [3,857 input tokens]                    → scores → pick &quot;Yes&quot;
+pass 2 (decode):   [… + &quot;Yes&quot;]                             → scores → pick &quot;,&quot;
+pass 3 (decode):   [… + &quot;Yes&quot; + &quot;,&quot;]                       → scores → pick &quot; he&quot;
+… until the model picks the special end token.</pre>
+<ul><li><strong>Prefill</strong> is one parallel pass over all input tokens — all 3,857 go through the 36 layers together, exactly like the ViT processed its 480. This is the step whose cost explodes with video length, and the step MARC attacks.</li><li><strong>Decode</strong> is the one-at-a-time loop. Each new token attends back to everything before it (that is what the KV cache stores). Its cost depends on answer length, not video length — which is why the MARC paper reports a 95% cut in visual tokens but only a 23.9% cut in generation latency.</li></ul>
+<h2>A complete run at toy scale: NanoVLM</h2>
+<p>Qwen's real tensors (3,857 × 2,048, vocabulary 151,936) are too big to draw, so here is the whole journey again on a machine small enough to see every piece: one 128 × 128 image, continuing the arithmetic of Part 1, through an invented <strong>NanoVLM</strong>. Same mechanics, same constants (14-px patches, 2 × 2 merge, frame pairs) — only the sizes are toy.</p>
+<figure><img src="img/fig02.png" alt="figure" width="788" height="238"></figure>
+<h3>Step 1: the image becomes 25 tokens</h3>
+<pre>128 × 128 = 16,384 px ≤ cap → no shrink; each side rounds to the NEAREST 28:
+  128 → 140    (a slight UPSCALE — below the cap, rounding goes to the nearest, not down)
+patches : (140 / 14)² = 10 × 10 = 100 ;  single image → duplicated → 1 frame pair
+tokens  : 100 / 4 (2 × 2 merge)  = 25 visual tokens</pre>
+<figure><img src="img/fig03.png" alt="A 128 by 128 image is resized to 140 by 140, cut into a 10 by 10 patch grid, and merged into a 5 by 5 grid of 25 visual tokens" width="788" height="303"></figure>
+<h3>Step 2: assemble the sequence: n = 29</h3>
+<figure><img src="img/fig04.png" alt="figure" width="788" height="128"></figure>
+<h3>Step 3: prefill: one parallel pass, two products</h3>
+<figure><img src="img/fig05.png" alt="All 29 rows pass through NanoVLM&#x27;s two layers at once, producing the KV shelf for both layers and the last row&#x27;s 8 vocabulary scores, from which yes is picked" width="788" height="393"></figure>
+<pre>NanoVLM shelf : 2 layers × (8 K + 8 V) × 2 B = 64 B per token ; whole request 29 × 64 B ≈ 1.9 KB
+Qwen, same formula: 36 × (256 + 256) × 2 B = 36 KB per token ; 64-frame request ≈ 142 MB</pre>
+<h3>Step 4: decode: “yes” goes back in, alone</h3>
+<figure><img src="img/fig06.png" alt="The sampled word yes is embedded as one row, passes through the same two layers, reads the shelf of thirty rows, appends its own K and V, and the new scores pick the end token" width="788" height="328"></figure>
+<h3>Step 5: after: stop, free, return</h3>
+<figure><img src="img/fig07.png" alt="Timeline: one wide prefill block, two small decode blocks, then the shelf is freed and the answer returned" width="788" height="170"></figure>
+<blockquote><p><strong>Scale it back up in your head.</strong> Every picture above is Qwen with the dials turned down: 29 rows → 3,857; width 8 → 2,048; 2 layers → 36; 8 vocabulary bars → 151,936 (that bar chart, computed for every position of a batch of 15, is the 35 GB tensor at the end of this post); 64 B per shelf row → 36 KB. Nothing else changes. If a sentence about VLMs ever feels abstract, re-run it on NanoVLM.</p></blockquote>
+<h2>The KV cache: the price of remembering the video</h2>
+<p>In the toy run every token left a few bytes on a shelf. In Qwen2.5-VL-3B that shelf costs <strong>36 KB per token</strong>. It is called the KV cache. Here is what it is, why it exists, and why video makes it big.</p>
+<p>One piece of background first. Inside every layer, each token builds three small vectors from itself: a <strong>query</strong> (what am I looking for?), a <strong>key</strong> (what do I contain?) and a <strong>value</strong> (what do I hand over if I am chosen?). A token reads the past by comparing its query with the keys of earlier tokens and mixing in their values. That is attention.</p>
+<h3>Why a cache exists at all</h3>
+<p>The answer comes out one word at a time. Each new word's attention must compare its query against the <strong>keys</strong> of every earlier token and mix in their <strong>values</strong> — in every one of the 36 layers. But the past never changes: token 17's K and V are identical at every step. So the model computes each token's K and V <em>once</em> and keeps them on a shelf. The shelf is the KV cache.</p>
+<figure><img src="img/fig08.png" alt="Without a cache, every generated word recomputes K and V for all tokens in all layers; with the cache, K and V are stored once and each new word only reads them and appends its own row" width="788" height="328"><figcaption>Queries are never cached: a token's q fires once, for that token itself. K and V are what every <em>future</em> word re-reads — only they earn shelf space.</figcaption></figure>
+<h3>The 36 KB, derived</h3>
+<pre>one token, one layer (Qwen2.5-VL-3B, bf16):
+  K : 2 KV heads × 128 numbers × 2 bytes = 512 B
+  V : the same                           = 512 B   → 1 KB per layer
+one token, whole model : 1 KB × 36 layers = 36 KB per token
+
+64-frame sample : 3,857 tokens × 36 KB ≈ 142 MB   batch 15 ≈ 2.1 GB
+after MARC      :   137 tokens × 36 KB ≈   5 MB   batch 15 ≈  76 MB</pre>
+<ul><li><strong>Only 2 of the 16 heads are stored.</strong> Qwen2.5-VL-3B uses grouped-query attention: 16 query heads share 2 K/V heads. Caching all 16 would cost 288 KB per token — GQA shrinks the shelf 8×.</li><li><strong>Prefill's second product.</strong> The parallel prefill pass yields two things: the first answer word, and the filled cache for all input rows at once. Each decode step then appends one 36 KB row.</li><li><strong>Per request, per batch.</strong> The cache lives for one request and is freed when it finishes; a batch of 15 holds 15 shelves side by side.</li></ul>
+<figure><img src="img/fig09.png" alt="To scale: the 64-frame cache is about 142 megabytes per sample, the MARC cache about 5 megabytes" width="788" height="271"></figure>
+<h2>A puzzle: the cache is not where the memory went</h2>
+<p>The MARC paper measures peak GPU memory on an A6000 with a batch of 15. It reports 41.63 GB for the 64-frame baseline and 11.48 GB after compression, a 72.4% reduction. That is about 30 GB saved.</p>
+<p>Now use the arithmetic above. At batch 15 the KV cache shrinks from 2.1 GB to 76 MB. That is real, but it explains only about 2 GB of the 30. Something else that grows with the number of tokens must account for the rest. The paper does not break its memory figure down, so what follows is my own estimate, not a measurement.</p>
+<figure><img src="img/fig10.png" alt="Memory bands before and after compression: weights fixed at about 7.5 GB, runtime overhead, KV cache 2.1 GB before, and the activations band around 30 GB dominated by the logits tensor" width="788" height="294"><figcaption>The two totals are the paper's. The split inside each bar is my estimate from the model's dimensions.</figcaption></figure>
+<p>The largest candidate is a tensor that is easy to overlook. At the end of prefill the model turns hidden states into scores over the vocabulary. Only the <em>last</em> position's scores are needed to pick the next word, but a plain forward pass computes them for <em>every</em> position:</p>
+<pre>scores = batch × sequence × vocabulary
+       = 15 × 3,857 × 151,936 entries
+in float32      = 15 × 3,857 × 151,936 × 4 B ≈ 35 GB
+after compression = 15 ×   137 × 151,936 × 4 B ≈ 1.25 GB</pre>
+<p>That is the right size to explain the gap. I have not confirmed that this is what happened in the paper's runs: it does not state the precision used or how the forward pass was written, and at half precision the same tensor would be half as large. What the arithmetic does show is that one ordinary implementation choice can outweigh the KV cache more than ten times over.</p>
+<p>One more caveat on my own numbers: they use the full 3,840-token case. The paper measures memory on MMVU, where its Table 4 gives an average of about 2,365 visual tokens per sample at 64 frames, so its real batches may have been smaller than my worst case.</p>
+<blockquote><p><strong>Why this matters when you read a memory number.</strong> A serving engine such as vLLM computes scores for the last position only, so this tensor all but disappears at any input length. A memory saving measured with a plain forward pass can therefore be much larger than the saving you would see in production, where the costs that truly scale with tokens are the KV cache and attention itself. Always ask how the number was measured.</p></blockquote>
+<h3>Three levers</h3>
+<p>Everything that scales with tokens fits one line:</p>
+<pre>token memory = tokens × bytes per token × batch − waste</pre>
+<ul><li><strong>Fewer tokens.</strong> Lower frame rates and pixel caps, retrieval, and token merging. This is the lever MARC pulls: 3,857 down to 137.</li><li><strong>Fewer bytes per token.</strong> Attention designs that store less per token, such as the grouped-query attention that already shrinks Qwen's cache 8 times, and cache quantization.</li><li><strong>Less waste.</strong> Systems work: computing scores for the last position only, and allocating the cache in pages instead of one large block.</li></ul>
+<h2>Check yourself</h2>
+<p>Three questions to try by hand. The answers are just below.</p>
+<ol>
+<li><b>Passes.</b> A request has 3,857 input tokens and the answer is 20 tokens long. How many passes through the model are there, and which one does almost all the work?</li>
+<li><b>A shorter clip.</b> A 16-frame clip with the same settings and the same question. How big is its KV cache for one request, and for a batch of 15?</li>
+<li><b>What is stored.</b> Why does the cache keep keys and values but not queries?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>One prefill pass over all 3,857 tokens, which also produces the first answer token, then one small decode pass for each further token. The prefill pass does almost all the work, because it is the only one whose size depends on the video.</li>
+<li>16 frames make 8 slices, so 8 × 120 = 960 visual tokens, plus about 17 for the text: 977 tokens. 977 × 36 KB ≈ 36 MB for one request, and about 540 MB for a batch of 15.</li>
+<li>A token's query is used once, when that token itself is processed. Its key and value are read again by every later token, so they are the only ones worth keeping.</li>
+</ol>
+<h2>What comes next</h2>
+<p>You can now say where the time goes (prefill grows with the video, decode with the answer) and what each token costs in memory. Part 3 turns to the method that removes the tokens: how MARC merges them, and what the paper leaves unstated.</p>
+</article>
+</body>
+</html>
