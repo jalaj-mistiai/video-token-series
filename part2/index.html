@@ -63,8 +63,9 @@ Qwen, same formula: 36 × (256 + 256) × 2 B = 36 KB per token ; 64-frame reques
 <figure><img src="img/fig08.png" alt="Without a cache, every generated word recomputes K and V for all tokens in all layers; with the cache, K and V are stored once and each new word only reads them and appends its own row" width="788" height="328"><figcaption>Queries are never cached: a token's q fires once, for that token itself. K and V are what every <em>future</em> word re-reads — only they earn shelf space.</figcaption></figure>
 <h3>The 36 KB, derived</h3>
 <pre>one token, one layer (Qwen2.5-VL-3B, bf16):
-  K : 2 KV heads × 128 numbers × 2 bytes = 512 B
-  V : the same                           = 512 B   → 1 KB per layer
+  K : 2 stored heads × 128 numbers × 2 bytes per number = 512 B
+  V : 2 stored heads × 128 numbers × 2 bytes per number = 512 B
+  K + V                                                 = 1,024 B = 1 KB per layer
 one token, whole model : 1 KB × 36 layers = 36 KB per token
 
 64-frame sample : 3,857 tokens × 36 KB ≈ 142 MB   batch 15 ≈ 2.1 GB
