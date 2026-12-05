@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Video token math: how a 64-second clip becomes 3,840 tokens</title>
-<meta name="description" content="Follow one camera frame from pixels to LLM tokens in Qwen2.5-VL, then scale it up to a video. Part 1 of a series on video token compression.">
+<meta name="description" content="Follow one camera frame from pixels to LLM tokens in Qwen2.5-VL, then scale it up to a video. Part 1 of a series on video token compression. Next: <a href="../part2/">Part 2: what video tokens cost</a>.">
 <style>
 body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
 article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
@@ -106,7 +106,7 @@ features          1,280 numbers   ViT width, chosen by the designers
 <li>Halving the frame rate throws away moments in time, so short events can disappear. Halving the pixel cap throws away detail, so small objects can disappear. For the truck question, keep the pixels and halve the frame rate: a person is only about one token wide at this cap, and stays in view for several seconds.</li>
 </ol>
 <h2>What comes next</h2>
-<p>You can now count the tokens for any frame size, frame rate and clip length by hand. Part 2 looks at what those tokens cost once they reach the language model: where the time goes between prefill and decode, and what the KV cache is.</p>
+<p>You can now count the tokens for any frame size, frame rate and clip length by hand. <a href="../part2/">Part 2</a> looks at what those tokens cost once they reach the language model: where the time goes between prefill and decode, and what the KV cache is.</p>
 </article>
 </body>
 </html>
