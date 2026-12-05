@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video token math: how a 64-second clip becomes 3,840 tokens</title>
+<meta name="description" content="Follow one camera frame from pixels to LLM tokens in Qwen2.5-VL, then scale it up to a video. Part 1 of a series on video token compression.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>Video token math: how a 64-second clip becomes 3,840 tokens</h1>
+<p class="sub">Before compression, retrieval or RL make sense, you need to be able to answer one question by hand: <em>how many tokens does this video cost?</em> We will follow one real CCTV frame from pixels to LLM tokens, then scale it up to a video.</p>
+<p><em>Part 1 of a series on video token compression. The worked example uses Qwen2.5-VL with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
+<h2>What is a token?</h2>
+<p>An LLM never sees letters or pixels. It sees a <strong>sequence of vectors</strong>, one per token, and does all its work on that sequence. For text, a tokenizer chops the sentence into pieces, and each piece is looked up in a table to get its vector.</p>
+<figure><img src="img/fig01.png" alt="figure" width="788" height="216"></figure>
+<p>To let the same LLM "see", a vision-language model (VLM) has to turn an image into vectors of exactly the same size, 2,048 numbers each, so they can sit in the same sequence as the text. Those are <strong>visual tokens</strong>. Token math is just counting how many of them an image or a video produces.</p>
+<blockquote><p><strong>Why the count matters.</strong> Almost every cost of the LLM grows with the number of tokens: compute, memory and latency. A short question is about 10 tokens. One minute of video can be thousands. That gap is the whole reason the MARC paper exists. Part 2 of this series covers the costs in detail.</p></blockquote>
+<h2>Our example: one 1280 × 720 CCTV frame</h2>
+<p>We use Qwen2.5-VL, the model in the MARC paper, with the paper's setting: each frame may use at most <code>128 × 28 × 28 = 100,352</code> pixels. Three numbers drive everything; memorise them.</p>
+<pre>14  patch size        the ViT cuts the image into 14 × 14 pixel squares
+2   spatial merge     2 × 2 neighbouring patches become 1 LLM token → 28 × 28 px per token
+2   temporal patch    2 consecutive video frames are packed into one patch</pre>
+<figure><img src="img/fig02.png" alt="figure" width="788" height="172"></figure>
+<h2>Step 1: Resize to a multiple of 28, under the pixel cap</h2>
+<p>The model needs each side to be a whole number of 28-pixel blocks, so later steps divide evenly. The pre-processor (a function called <code>smart_resize</code>) does two things:</p>
+<ol><li><strong>Check the budget.</strong> 1280 × 720 = 921,600 px, which is 9.18× the cap of 100,352 px.</li><li><strong>Shrink both sides by the same factor</strong>, √9.18 = 3.03, which keeps the aspect ratio: 1280 / 3.03 = 422.4 and 720 / 3.03 = 237.6. Then <strong>round each down</strong> to a multiple of 28: 422.4 → <strong>420</strong> (15 × 28) and 237.6 → <strong>224</strong> (8 × 28).</li></ol>
+<figure><img src="img/fig03.png" alt="1280 by 720 frame shrunk to 420 by 224, drawn to scale" width="788" height="373"><figcaption>Drawn to scale. The model only ever sees the small rectangle. Rounding down means the result is slightly under the cap (94,080 &lt; 100,352).</figcaption></figure>
+<h2>Step 2: Cut into 14 × 14 patches</h2>
+<p>420 / 14 = <strong>30</strong> patches across, 224 / 14 = <strong>16</strong> down, so <strong>480 patches</strong>. Each patch holds 14 × 14 pixels × 3 colours = 588 numbers. The thin lines below are patches; the thick lines group them into 2 × 2 blocks of 28 × 28 px, which will become LLM tokens in Step 5.</p>
+<figure><img src="img/fig04.png" alt="The 420 by 224 frame with a 14 pixel patch grid and a 28 pixel token grid; one 2 by 2 block highlighted" width="788" height="451"><figcaption>A worker is about one token wide at this resolution. Keep that in mind: small objects in wide CCTV views get very few tokens.</figcaption></figure>
+<h2>Step 3: Pack two frames into one patch</h2>
+<p>For video, Qwen2.5-VL stacks each pair of consecutive frames and cuts patches through both at once: a patch is now 2 × 14 × 14 × 3 = 1,176 numbers. So <strong>two frames still give 480 patches</strong>, not 960. We call each pair a <strong>temporal slice</strong>. A single image is simply duplicated to make a pair.</p>
+<figure><img src="img/fig05.png" alt="Eight frames paired into four temporal slices of 120 tokens each" width="788" height="193"><figcaption>8 frames → 4 slices → 4 × 120 = 480 tokens. The number of frames is rounded to an even number for this reason.</figcaption></figure>
+<h2>Steps 4 and 5: Encode, then merge 2 × 2 into one token</h2>
+<p>The vision encoder (a ViT) turns the 480 patches into 480 vectors of 1,280 numbers. Its work scales with the number of patches, and MARC does not reduce it. Then a small <strong>merger</strong> takes each 2 × 2 group of neighbouring patch vectors, glues them end to end (4 × 1,280 = 5,120 numbers), and a 2-layer MLP projects that to <strong>2,048 numbers</strong>, the LLM's vector size. 480 / 4 = <strong>120 tokens</strong>.</p>
+<figure><img src="img/fig06.png" alt="Four patch vectors of 1280 concatenated into 5120 then projected by an MLP to one token of 2048" width="788" height="249"></figure>
+<blockquote><p><strong>The one formula to keep.</strong> </p></blockquote>
+<h3>What exactly is inside one token? Two different 2s</h3>
+<p>Qwen2.5-VL uses two separate 2s at two separate moments. The <strong>temporal 2</strong> happens first, inside every patch: one ViT patch is the same 14 × 14 square taken from <em>both</em> frames of the pair. The <strong>spatial 2 × 2</strong> happens after the ViT: four <em>neighbouring</em> patches of the same slice (side by side, above and below) become one token. It is never one patch from each frame.</p>
+<figure><img src="img/fig07.png" alt="Step A: the same 14 by 14 square from two frames makes one patch of 1,176 numbers. Step B: four neighbouring patches make one token of 4,704 numbers." width="788" height="227"></figure>
+<pre>1 pixel          = 3 numbers (R, G, B)
+1 frame-square   = 14 × 14 × 3                 =    588 numbers   one frame only
+1 ViT patch      = 14 × 14 × 3 × 2             =  1,176 numbers   temporal 2: both frames
+1 LLM token      = 4 patches × 1,176            = 4,704 numbers   spatial 2 × 2
+                 = 28 × 28 × 3 × 2             same thing, written as pixels</pre>
+<figure><img src="img/fig08.png" alt="figure" width="788" height="198"></figure>
+<blockquote><p><strong>Check that it adds up.</strong> One slice from both directions: 420 × 224 px × 3 colours × 2 frames = 564,480 numbers, and 120 tokens × 4,704 = 564,480 numbers. The two counts agree, so every pixel of both frames lands in exactly one token, with nothing counted twice.</p></blockquote>
+<blockquote><p><strong>Common mistake.</strong> 14 × 14 × 3 × 2 × 2 = 2,352 reads the 2 × 2 as "one patch from each frame". That counts the frames but only two of the four neighbouring patches, so it covers half the token. The frames are already inside each patch (step A); the 2 × 2 is purely spatial (step B). That is also why the formula divides frames by 2 but H and W by 28.</p></blockquote>
+<h3>From raw numbers to features: where 1,280 and 2,048 come from</h3>
+<p><strong>Picture 1: pixels versus numbers.</strong> A pixel is not one number. It has three colour values, so every pixel count is multiplied by 3.</p>
+<figure><img src="img/fig09.png" alt="Two frames of 14 by 14 pixels make 392 pixels; each pixel is 3 numbers; so one patch is 1,176 numbers and one token is 4,704 numbers" width="788" height="182"></figure>
+<p><strong>Picture 2: a slice covers 2 seconds, but only 2 moments.</strong> At 1 fps the pair is the frame at 0 s and the frame at 1 s. The slice stands for about 2 seconds of video, but anything that starts and ends between two samples never reaches the model.</p>
+<figure><img src="img/fig10.png" alt="Timeline from 0 to 4 seconds with samples every second; slice 1 is samples at 0 and 1 second; a half-second event between samples is missed" width="788" height="182"></figure>
+<p><strong>Picture 3: raw numbers become learned features.</strong> 1,280 is not calculated from pixels. It is the width the designers chose for the vision encoder, just as 2,048 is the width of the LLM. Heights below are drawn to scale: each bar's height is its number of values. This picture follows <em>one</em> patch's lane through the machine; Picture 4 below shows all 480 lanes at once and where the merge really happens.</p>
+<figure><img src="img/fig11.png" alt="Bars to scale: raw patch 1,176 values, patch embedding to 1,280 features, 32 ViT layers keep 1,280, four neighbours concatenated to 5,120 versus 4,704 raw, MLP merger to one 2,048-value LLM token" width="788" height="384"></figure>
+<pre>raw patch         1,176 numbers   14×14 px × 3 colours × 2 frames
+  ↓ patch embedding: multiply by a learned 1,176 × 1,280 weight matrix
+features          1,280 numbers   ViT width, chosen by the designers
+  ↓ 32 transformer layers; the width stays 1,280 the whole way
+4 neighbours      4 × 1,280 = 5,120 numbers
+  ↓ MLP merger: 5,120 → 5,120 → 2,048
+1 LLM token       2,048 numbers   LLM width, chosen by the designers</pre>
+<ul><li><strong>Features, not pixels.</strong> After the patch embedding, the 1,280 numbers are learned measurements of the patch (edges, texture, colour, change between the two frames). You can no longer point at one of them and call it a pixel.</li><li><strong>1,280 is bigger than 1,176, and that's fine.</strong> This step is about a richer description, not about saving space.</li><li><strong>The real squeeze is the merger.</strong> 4,704 raw values (dashed bar) end as 2,048 numbers in the token: a bit under half.</li><li><strong>Conv3d = linear layer here.</strong> The code uses a Conv3d with a 2 × 14 × 14 kernel and the same stride, so the kernel never overlaps itself. That is exactly one weight matrix applied to each patch on its own.</li></ul>
+<p><strong>Picture 4: the whole slice, end to end.</strong> One patch does <em>not</em> turn into one token on its own. All 480 vectors travel through the ViT together, as one sequence, and nothing merges until all 32 layers are done. Only then does the merger fold each 2 × 2 group of <em>output</em> vectors into a token.</p>
+<figure><img src="img/fig12.png" alt="All 480 patch vectors enter a stack of 32 ViT layers together, come out as 480 context-aware vectors, are merged in groups of four into 120 LLM tokens, and join the question text in the LLM" width="788" height="539"></figure>
+<p>So the LLM token is computed from the patch <em>vectors that come out of layer 32</em>, never from pixels and never from the freshly embedded vectors. By then, each vector is no longer "just its own 28 × 28 square": attention has mixed in what the rest of the image looks like, so a token is a summary of its square <em>written after reading the whole slice</em>. That is also why MARC can average tokens later and lose less than averaging pixels would.</p>
+<p>Note that 32 and 36 are depths of <em>two separate networks</em>: the ViT has 32 layers, the LLM has 36, and nothing requires them to match — the ViT runs completely first, then the LLM starts. The only number the two must agree on is the interface: the merger outputs 2,048-wide vectors because that is the LLM's width.</p>
+<p>And keep the three axes of the network apart. Resolution never changes the model itself — it only changes how many vectors go down the line:</p>
+<figure><img src="img/fig13.png" alt="figure" width="788" height="297"></figure>
+<blockquote><p><strong>Factory picture.</strong> The ViT is an assembly line with 32 fixed stations. The resolution cap decides how many parts you send down the line, never how many stations there are — and every part must pass every station; there is no skipping layers for small images. More parts = more total work, which is why token count, not layer count, is what compression attacks. Part 2 prices this work.</p></blockquote>
+<h2>From one frame to a video</h2>
+<p>Now scale up. The paper samples video at 1 frame per second and keeps at most 64 frames. A 64-second clip from the same camera:</p>
+<pre>64 s × 1 fps          = 64 frames
+64 frames / 2         = 32 temporal slices
+32 slices × 120       = 3,840 visual tokens     (+ ~10 tokens for the question)</pre>
+<p>And if you did not cap the resolution? The same 1280 × 720 frame rounded to multiples of 28 is 1288 × 728, which is 46 × 26 = 1,196 tokens per slice. Same 64 frames: <strong>38,272 tokens</strong>. That is why the paper caps each frame at 128 tokens' worth of pixels.</p>
+<figure><img src="img/fig14.png" alt="Linear scale. The question is invisible next to the video. MARC compresses the orange 3,840 down to the 120 above it." width="788" height="215"><figcaption>Linear scale. The question is invisible next to the video. MARC compresses the orange 3,840 down to the 120 above it.</figcaption></figure>
+<h2>Now decode the paper&#x27;s numbers</h2>
+<p>With the formula you can check every token figure in the paper yourself.</p>
+<figure><img src="img/fig15.png" alt="figure" width="788" height="388"></figure>
+<h2>Check yourself</h2>
+<p>Work these by hand. The one formula above is all you need; question 6 also needs Table 6 of the paper.</p>
+<ol><li><b>1080p.</b> A 1920 × 1080 frame with the paper's 128 × 28 × 28 cap: resized size and tokens per slice? Why is the answer the same as for 720p?</li><li><b>4:3 camera.</b> Same cap, 640 × 480 frame. Tokens per slice?</li><li><b>Long video.</b> 10 minutes at 1 fps with 120 tokens per slice. How many tokens? How many times MARC's budget is that?</li><li><b>Odd frames.</b> Why does Qwen2.5-VL want an even number of frames, and what happens to a single image?</li><li><b>Two ways to halve.</b> You can halve the token count by halving the fps or by roughly halving the pixel cap. What does each throw away? Which would you choose for "was anyone on top of the truck?"</li><li><b>Check the caption.</b> Table 6 says compression keeps "approximately 5%" of tokens. Compute the real percentage for the 512-frame and 64-frame rows.</li><li><b>The merger.</b> The 2 × 2 merge cuts tokens 4×. Why does it lose less information than shrinking the image by 2× on each side?</li></ol>
+<h2>What comes next</h2>
+<p>You can now count the tokens for any frame size, frame rate and clip length by hand. Part 2 looks at what those tokens cost once they reach the language model: where the time goes between prefill and decode, and what the KV cache is.</p>
+</article>
+</body>
+</html>
