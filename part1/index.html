@@ -93,8 +93,18 @@ features          1,280 numbers   ViT width, chosen by the designers
 <p>With the formula you can check every token figure in the paper yourself.</p>
 <figure><img src="img/fig15.png" alt="figure" width="788" height="388"></figure>
 <h2>Check yourself</h2>
-<p>Work these by hand. The one formula above is all you need; question 6 also needs Table 6 of the paper.</p>
-<ol><li><b>1080p.</b> A 1920 × 1080 frame with the paper's 128 × 28 × 28 cap: resized size and tokens per slice? Why is the answer the same as for 720p?</li><li><b>4:3 camera.</b> Same cap, 640 × 480 frame. Tokens per slice?</li><li><b>Long video.</b> 10 minutes at 1 fps with 120 tokens per slice. How many tokens? How many times MARC's budget is that?</li><li><b>Odd frames.</b> Why does Qwen2.5-VL want an even number of frames, and what happens to a single image?</li><li><b>Two ways to halve.</b> You can halve the token count by halving the fps or by roughly halving the pixel cap. What does each throw away? Which would you choose for "was anyone on top of the truck?"</li><li><b>Check the caption.</b> Table 6 says compression keeps "approximately 5%" of tokens. Compute the real percentage for the 512-frame and 64-frame rows.</li><li><b>The merger.</b> The 2 × 2 merge cuts tokens 4×. Why does it lose less information than shrinking the image by 2× on each side?</li></ol>
+<p>Three questions to try by hand. The answers are just below.</p>
+<ol>
+<li><b>1080p.</b> A 1920 × 1080 frame with the paper's 128 × 28 × 28 cap: what is the resized size, and how many tokens per slice? Why is the answer the same as for 720p?</li>
+<li><b>Long video.</b> 10 minutes at 1 fps with 120 tokens per slice. How many tokens? How many times a 120-token budget is that?</li>
+<li><b>Two ways to halve.</b> You can halve the token count by halving the frame rate or by roughly halving the pixel cap. What does each throw away? Which would you choose for "was anyone on top of the truck?"</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>420 × 224, which is 15 × 8 = 120 tokens per slice. 720p and 1080p have the same 16:9 shape, and the cap fixes the total number of pixels, so both shrink to the same size.</li>
+<li>600 frames make 300 slices, and 300 × 120 = 36,000 tokens. That is 300 times a 120-token budget.</li>
+<li>Halving the frame rate throws away moments in time, so short events can disappear. Halving the pixel cap throws away detail, so small objects can disappear. For the truck question, keep the pixels and halve the frame rate: a person is only about one token wide at this cap, and stays in view for several seconds.</li>
+</ol>
 <h2>What comes next</h2>
 <p>You can now count the tokens for any frame size, frame rate and clip length by hand. Part 2 looks at what those tokens cost once they reach the language model: where the time goes between prefill and decode, and what the KV cache is.</p>
 </article>
