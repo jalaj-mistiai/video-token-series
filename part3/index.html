@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How MARC removes video tokens, and what the paper leaves unstated</title>
+<meta name="description" content="A close reading of the MARC video token compression paper: the retriever, the merge equations worked by hand, what the paper leaves unspecified, and how to read its results. Part 3 of a series.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>How MARC removes video tokens, and what the paper leaves unstated</h1>
+<p class="sub">Parts 1 and 2 counted the tokens and priced them. This part looks at the method that removes them: retrieve the relevant clips, then merge their frames. It also reads the paper closely enough to list what it does not tell you.</p>
+<p><em>Part 3 of a series on video token compression. Earlier: <a href="../part1/">Part 1, video token math</a> and <a href="../part2/">Part 2, what video tokens cost</a>. The paper is MARC (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>); the numbers quoted are from its third version.</em></p>
+<h2>The whole pipeline on one page</h2>
+<p>Two stages. Retrieval decides <em>which</em> parts of the video the model sees. Compression decides <em>how many tokens</em> those parts cost. C-GRPO, covered later in this series, is a training method for the LLM, so it does not appear at inference time except as the weights it produced.</p>
+<h3>Where every number comes from, end to end</h3>
+<p>One pass, starting from the two things that actually arrive: a video <em>and</em> a question. Token bars drawn to scale. Note what is <em>fixed</em> (the 64-frame budget, MARC's setting) and what MARC's own layer actually changes (the last two bars).</p>
+<figure><img src="img/fig01.png" alt="End to end: a video and a user question arrive together, the retriever scores every clip against the question and keeps the top three, which are joined, sampled to the 64-frame budget, encoded into 3840 tokens, merged to 120 tokens, and answered by the LLM" width="788" height="817"><figcaption>Read the two blue-vs-teal bars together: that visual ratio is the paper's entire headline. Everything above them is choosing <em>what</em> to compress; everything below is what the saving buys.</figcaption></figure>
+<figure><img src="img/fig02.png" alt="MARC inference pipeline: retrieval stage then compression and reasoning stage" width="788" height="290"><figcaption>Compression happens after the vision encoder, before the LLM. Read Figure 1 (left) in the paper: the merge box sits between the "Visual Token Matrix" and the LLM. This one placement fact explains most of the latency results further down.</figcaption></figure>
+<h2>Stage 1: the Visual Memory Retriever</h2>
+<p>The pitch is cognitive: people remember experience as discrete episodes and recall them at event boundaries (event segmentation theory). In engineering terms VMR is plain video RAG with three steps.</p>
+<ol><li><strong>Segment.</strong> An event-based segmentation module (the paper cites TransNetV2, Souček &amp; Lokoč, 2024) finds temporal boundaries, so each clip is one coherent event instead of a fixed-length window.</li><li><strong>Embed.</strong> Clips and the question are mapped into one contrastive space with an embedding model (the paper cites Perception Encoder, Bolya et al., 2025).</li><li><strong>Retrieve.</strong> Nearest-neighbour search returns the top-k clips (k = 3 in every experiment). They are concatenated ("rearranged") into a shorter video and sampled at 1 fps.</li></ol>
+<h3>What the ablation says about VMR on its own</h3>
+<p>Table 2 runs the untrained Qwen2.5-VL-3B at 64 frames with and without VMR. Retrieval alone raises the mean from 42.21 to <strong>45.56</strong>. The win is largest on MVBench (44.77 → 57.24), because uniform sampling of a many-clip video wastes frames on irrelevant clips while top-3 spends all 64 on relevant ones.</p>
+<p>It hurts on long videos: VideoMME drops 53.55 → 51.85 and VideoMMMU 35.33 → 34.33. VideoMME has a third of its videos near 515 s and a third near 2,466 s; those split into many clips (sometimes over 100), and three clips cannot hold the evidence chain. Raising k does not fix it cheaply, as Appendix A.4 notes.</p>
+<blockquote><p><strong>Practical catch for fixed cameras.</strong> TransNetV2 is a <em>shot-transition</em> detector: it was built to find cuts and dissolves in edited video. A fixed industrial camera has no cuts, so this segmenter would return one giant clip. For CCTV you need an activity-based event detector (motion, detector tracks, embedding change-points) in that slot.</p></blockquote>
+<h2>Stage 2: the merge layer</h2>
+<p>The compressor itself: the only part of MARC that actually turns 3,840 tokens into 120. It has <strong>no learned parameters</strong>: it is a sorting loop over cosine similarities. Everything clever about MARC happens on either side of it.</p>
+<h3>Three ways to spend fewer tokens</h3>
+<p>Before the loop, the family tree. Every token-compression method is one of these three:</p>
+<figure><img src="img/fig03.png" alt="Three compression families: pruning discards tokens, merging averages them, resampling learns a fixed set of query tokens" width="788" height="283"></figure>
+<p>MARC merges. Pruning throws evidence away, and resampling needs its own pre-training. Merging keeps a contribution from every input token and has no parameters to train, so it can be bolted onto a finished model. Whether that actually beats simply dropping frames is an empirical question, and Part 6 measures it.</p>
+<h3>The equations</h3>
+<p>The compressor has no learned parameters. It is ToMe-style cosine merging (the same family as MovieChat), arranged in two passes so it respects the event structure VMR produced.</p>
+<pre>H  = {h₁ … h_T},  T = N·P                       (1) N frames × P patch tokens, h ∈ ℝᵈ
+S_j = {H_(j−1)m+1 … H_jm}                         (2) windows of m consecutive frames
+sim(Hₐ,H_b) = (1/P) Σ_p cos(hₐ⁽ᵖ⁾, h_b⁽ᵖ⁾)          (3) patch-aligned: patch p vs patch p
+H_merge = ½ (Hₐ + H_b)                            (4) replace the pair by its mean
+n_j = max(1, (1−ρ)·|S_j|)                           (5) per-window frame budget
+if N′ &gt; N_target = ⌊(1−ρ)N⌋ → same merge, globally  last-resort cross-window pass</pre>
+<ul><li><strong>Only neighbours merge.</strong> The loop always merges the most similar <em>consecutive</em> pair, so every output token covers a contiguous run of time.</li><li><strong>Patch-aligned similarity</strong> compares the same grid cell across two frames. That is a strong assumption for a moving camera and an ideal one for a fixed camera, where the background cells match almost perfectly.</li><li><strong>Local first.</strong> Redundancy is highest inside one event, so the windows absorb most merging. The global pass only runs if the budget is still exceeded, and that is where events from different clips can collapse together.</li><li><strong>Position ids change.</strong> Qwen2.5-VL uses M-RoPE with a T × H × W grid; merging shrinks T, which the paper calls the "updated grid THW′". The LLM then sees far fewer temporal positions than it met in pre-training, which is presumably part of what the later training has to repair.</li></ul>
+<h3>Worked: six frames down to one</h3>
+<p>Consecutive similarities, with something happening between f3 and f4:</p>
+<pre>   f1─f2   f2─f3   f3─f4   f4─f5   f5─f6
+   0.95    0.93   0.60    0.97    0.96
+                   ↑ the event boundary
+
+step 1   merge f4,f5  (0.97)  → f45
+step 2   merge f45,f6 (0.96)  → f456
+step 3   merge f1,f2  (0.95)  → f12
+step 4   merge f12,f3 (0.93)  → f123
+step 5   merge f123,f456      ← the 0.60 boundary, merged LAST</pre>
+<blockquote><p><strong>The one property that makes this work at all.</strong> Dissimilar frames score low, so the loop <em>avoids</em> merging across them until it has no choice. Redundant, static footage collapses first; moments of change hold out longest. On an industrial camera where 95% of frames are identical, that means the compressor spends its budget almost exactly where you would have asked it to.</p></blockquote>
+<h3>Equation 4 depends on the order of merging</h3>
+<p>Merging is a <em>plain</em> average, applied repeatedly. Follow four frames merged in sequence and count the weights:</p>
+<pre>merge(A,B) = ½A + ½B
+merge(that, C) = ½(½A + ½B) + ½C = ¼A + ¼B + ½C
+merge(that, D) = ⅛A + ⅛B + ¼C + ½D
+
+A contributed 12.5%.  D contributed 50%.  Same number of frames, 4× the influence.</pre>
+<p>The frame merged <strong>last</strong> dominates its token — an artefact of merge order, not of importance. The standard fix (ToMe's) is a size-weighted mean: track how many original frames each merged token represents and weight by that, giving a true average. The paper writes equation 4 as the plain mean. Whether the implementation does the weighted version is worth checking in their code before you copy it.</p>
+<h2>What the paper leaves unstated</h2>
+<p>To reproduce the merge you have to make several choices the paper does not make for you. I looked for each of these in the main text and the appendix:</p>
+<ul><li><strong>The window size <em>m</em> and the ratio <em>ρ</em>.</strong> Both appear in the equations. Neither is given a value anywhere.</li><li><strong>What a "frame" is.</strong> The equations merge frames. But Qwen2.5-VL's vision tower emits one slice per <em>two</em> frames (Part 1), so at the point where the merge sits there are no single-frame embeddings to merge.</li><li><strong>The timestamp of a merged frame.</strong> A merged frame covers a stretch of time, and the model needs one position for it. The paper says only that the output has an "updated grid". The first frame's time, the average, or a fresh count from zero are all defensible.</li><li><strong>The rounding in equation 5.</strong> The cross-window target is rounded down. Whether the per-window budget is too is not clear from the text.</li><li><strong>How each benchmark is scored.</strong> The paper uses one prompt for all evaluation, but does not say, for example, which of TempCompass's four task types are included or which scoring tool is used.</li><li><strong>The weight of the retention reward in training.</strong> It is a symbol in an equation, with no value.</li></ul>
+<p>None of this makes the method wrong. It means that a reproduction has to choose, and should say what it chose. In Part 6 I run the choices I had to make, the window size and the timestamp rule among them, and report whether they matter.</p>
+<h2>Results, and what they mean</h2>
+<figure><img src="img/fig04.png" alt="The paper&#x27;s main results for eight model rows on six benchmarks" width="788" height="359"><figcaption>From the paper's Tables 1 and 2. *VidCom² keeps ~120 tokens spread over 64 frames. Benchmarks: VSI-Bench, VideoMMMU, MMVU (mc), MVBench, TempCompass, VideoMME (no subs).</figcaption></figure>
+<ul><li><strong>TempCompass jumps 38 → 55</strong> for every RL- or SFT-trained row, including SFT without VMR. So that gain appears to come from training, not from compression or retrieval. It lifts MARC's mean by about 3 points on its own.</li><li><strong>VideoMME falls 53.55 → 39.44</strong> (74% retained). Long videos lose most of their temporal chain at top-3 and 1 frame. With an 8-frame budget (12.8% of tokens) MARC reaches 45.33 against 44.37 for native 16 frames (Table 5).</li><li><strong>τ barely matters:</strong> 0.4 → 41.34, 0.6 → 42.20, 0.8 → 41.40, single runs, no variance reported.</li></ul>
+<h3>Efficiency, and why latency fell less than tokens</h3>
+<p>Tokens fell 95% but end-to-end latency fell 11%. With only ~3,840 input tokens the LLM prefill was never the bottleneck: the ViT still encodes every frame and decoding the reasoning tokens is unchanged. Table 6 in the appendix shows the gain growing with input size, because prefill and attention dominate once the input is large.</p>
+<figure><img src="img/fig05.png" alt="Latency bars for 64, 128, 256 and 512 frames before and after compression" width="788" height="235"><figcaption>Generation latency before and after compression, from the paper's Table 6.</figcaption></figure>
+<p>Even at 512 frames, 7.65 s remain after compression: a floor that removing tokens cannot touch. On memory, the paper reports 41.63 GB falling to 11.48 GB at a batch of 15. <a href="../part2/">Part 2</a> works through where that memory goes.</p>
+<h2>Reading it critically</h2>
+<ol><li><strong>The headline mixes two effects.</strong> "42.20 vs 42.21" compares MARC (with VMR) against a baseline without VMR. The fair comparison is VMR at 64 frames, 45.56. Compression plus RL therefore costs about 3.4 points (7%). Retrieval hides the loss. The paper also states that only the MARC experiments use the retriever, yet its own Table 2 has a retriever row for the base model, and that row is the higher one.</li><li><strong>The baselines had neither retrieval nor training.</strong> The compression baselines are training-free methods run on the base model, and by the paper's own statement they do not use the retriever. MARC, with retrieval and training, is compared against methods that had neither.</li><li><strong>No plain-GRPO ablation.</strong> Nothing compares C-GRPO against GRPO on the same compressed inputs with α = 0. The only training comparison is SFT on different data (10K CoT samples vs 5K RL samples). We cannot tell how much of the gain is the retention reward and how much is ordinary Video-R1-style RL.</li><li><strong>Retrieval cost is not accounted for.</strong> The paper does not say whether segmentation, clip embedding and search are included in its latency figures. Retrieval also depends on the question, so the compressed input has to be built again for every question.</li><li><strong>The ViT is not compressed.</strong> For edge devices the encoder cost matters as much as the LLM cost.</li><li><strong>Weak statistics.</strong> Single runs, no confidence intervals, differences under one point treated as findings. The InternVL3.5-2B row (VideoMME 4.26) looks more like an evaluation problem than a real score.</li></ol>
+<blockquote><p><strong>What is solid.</strong> Retrieve-then-compress is a sound ordering, the retrieval gains on multi-clip benchmarks are large and plausible, the latency scaling story is physically right, and the authors are open about the long-video failure. Treat the paper as strong evidence for "retrieval first" and weaker evidence for "C-GRPO specifically".</p></blockquote>
+<h2>A prediction to test</h2>
+<p>The merge keeps the spatial grid and collapses the timeline. If that is the whole story, different kinds of question should fare very differently:</p>
+<figure><img src="img/fig06.png" alt="A table predicting which question types survive merging: presence and counting yes, order, duration and exact time no" width="788" height="350"></figure>
+<p>In one sentence: <strong>merging should preserve what the scene looks like and sacrifice when things happened.</strong> That is a prediction, not a result. The paper reports one mean per benchmark, so it can neither confirm nor refute it. Part 6 tests it on 1,580 questions.</p>
+<h2>Check yourself</h2>
+<p>Three questions to try by hand. The answers are just below.</p>
+<ol>
+<li><b>Equation 5.</b> N = 64 frames, windows of m = 8, and ρ = 0.98. How many frames survive the per-window stage, what is the overall target, and does the cross-window pass run?</li>
+<li><b>Order dependence.</b> Frames A, B, C and D are merged one after another with equation 4. What is each frame's final weight, and what does that do to a two-second event sitting at A?</li>
+<li><b>Why neighbours only?</b> What would break if the loop merged the two most similar frames anywhere in the clip, not just consecutive ones?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>There are 64 / 8 = 8 windows. Each keeps max(1, 0.02 × 8) = 1 frame, so 8 frames survive. The overall target is 0.02 × 64 = 1.28, rounded down to 1. Eight is more than one, so the cross-window pass runs and merges the eight into one.</li>
+<li>The weights are 1/8, 1/8, 1/4 and 1/2. The event at A ends up as one eighth of the merged frame, while whatever was in D makes up half of it.</li>
+<li>A merged frame could then mix moments from different parts of the clip. It would no longer cover one stretch of time, so it could not be given a meaningful timestamp, and the order of events would be lost.</li>
+</ol>
+<h2>What comes next</h2>
+<p>The remaining parts cover how the model is trained after compression, how to do the merge yourself in code, and what compression costs when you measure it.</p>
+</article>
+</body>
+</html>
