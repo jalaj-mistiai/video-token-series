@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Opening a vision-language model: editing visual tokens by hand</title>
+<meta name="description" content="How to run the vision tower and the language model of Qwen2.5-VL separately and edit the visual tokens in between, in eight steps, with the controls that prove the result is real. Part 4 of a series on video token compression.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>Opening a vision-language model: editing visual tokens by hand</h1>
+<p class="sub">To measure what token compression costs, you have to change the tokens. That means splitting a VLM at the joint between its vision tower and its language model, and proving you did not break anything on the way.</p>
+<p><em>Part 4 of a series on video token compression. Earlier: <a href="../part1/">Part 1, video token math</a>, <a href="../part2/">Part 2, what video tokens cost</a>, <a href="../part3/">Part 3, how MARC removes tokens</a>. The model is Qwen2.5-VL-3B.</em></p>
+<p>I wanted to know what video token compression actually costs, so I had to do something the libraries do not expose: reach inside a vision-language model and change the visual tokens before the language model reads them.</p>
+<p>The first version appeared to work. The model gave sensible answers. Nothing crashed, nothing warned. It was also completely wrong: the library was silently discarding the position information I was passing in, so the model was reading the video with no idea where or when anything happened, and answering plausibly anyway.</p>
+<p>The only clue was indirect. I was comparing three different rules for timestamping a merged frame, and all three produced <em>exactly</em> the same text. Three different inputs cannot give identical output unless the thing you are changing is being ignored.</p>
+<p>This post is the working version: how to open a VLM at the one joint that matters, in about 150 lines, and how to prove the result is real.</p>
+<h2>The idea in one picture</h2>
+<p>The model is two machines joined at one point. <code>generate()</code> runs both and keeps the joint closed. We run each machine ourselves and work on what passes between them.</p>
+<figure><img src="img/fig01.png" alt="Top: generate runs the vision tower and the language model as one closed box. Bottom: by hand, the vision tower is run alone, the tokens are edited, then the language model is run alone." width="788" height="283"></figure>
+<p>The file is <code>scripts/minimal_splice.py</code>. It has no classes and no options, and it merges slices in equal runs to stay short. The full harness does the same eight steps with more care; everything here is the short version.</p>
+<h2>Step 0: load the model and name its parts</h2>
+<pre>processor = AutoProcessor.from_pretrained(
+    MODEL_ID, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS
+)
+processor.image_processor.min_pixels = MIN_PIXELS
+processor.image_processor.max_pixels = MAX_PIXELS
+model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+    MODEL_ID, torch_dtype=torch.bfloat16, device_map=&quot;cuda&quot;
+).eval()
+dev = model.device
+
+vision_tower = model.visual                  # frames -&gt; visual tokens
+language_model = model.model                 # tokens -&gt; hidden states
+to_vocabulary = model.lm_head                # hidden state -&gt; a score per word
+embed_text = model.get_input_embeddings()    # token id -&gt; vector</pre>
+<p><strong>What just happened.</strong> The model is loaded once, as usual. Then we take a handle to each of its parts. These parts already exist inside the model; <code>generate()</code> uses all four internally. We are only giving them names so we can call them one at a time.</p>
+<figure><img src="img/fig02.png" alt="Nothing is modified. No weights change anywhere in this file. The two pixel numbers set MARC&#x27;s limit of at most 128 toke" width="788" height="198"><figcaption>Nothing is modified. No weights change anywhere in this file. The two pixel numbers set MARC's limit of at most 128 tokens per frame.</figcaption></figure>
+<h2>Step 1: build the normal inputs</h2>
+<pre>messages = [{
+    &quot;role&quot;: &quot;user&quot;,
+    &quot;content&quot;: [
+        {&quot;type&quot;: &quot;video&quot;, &quot;video&quot;: args.video, &quot;fps&quot;: 1.0, &quot;max_frames&quot;: 64,
+         &quot;min_pixels&quot;: MIN_PIXELS, &quot;max_pixels&quot;: MAX_PIXELS},
+        {&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: args.question},
+    ],
+}]
+prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+try:
+    images, videos, video_kwargs = process_vision_info(messages, return_video_kwargs=True)
+except TypeError:
+    images, videos = process_vision_info(messages)
+    video_kwargs = {}
+video_kwargs = {k: v for k, v in video_kwargs.items() if k == &quot;fps&quot;}
+inputs = processor(
+    text=[prompt], images=images, videos=videos,
+    padding=True, return_tensors=&quot;pt&quot;, **video_kwargs,
+).to(dev)
+
+input_ids = inputs[&quot;input_ids&quot;]          # (1, sequence length)
+grid = inputs[&quot;video_grid_thw&quot;]          # [[slices, patch rows, patch cols]]
+print(f&quot;1. prompt is {input_ids.shape[1]} tokens long, grid = {grid[0].tolist()}&quot;)</pre>
+<p><strong>What just happened.</strong> This is the standard recipe from the model's own documentation, unchanged. It produces everything <code>generate()</code> would need. Three of the things inside <code>inputs</code> matter to us:</p>
+<figure><img src="img/fig03.png" alt="figure" width="788" height="181"></figure>
+<p>The placeholders are the important idea. They are empty seats that say "the video goes here". The grid also explains the token count: 18 x 26 patches per slice, and every 2 x 2 patches become one token, so 18 x 26 / 4 = 117 tokens per slice.</p>
+<h2>Step 2: run only the vision tower</h2>
+<pre>with torch.no_grad():
+    visual = vision_tower(
+        inputs[&quot;pixel_values_videos&quot;].to(dev, model.dtype), grid_thw=grid
+    )                                    # (visual tokens, 2048)
+T = int(grid[0, 0])                      # number of slices
+S = visual.shape[0] // T                 # tokens in one slice
+print(f&quot;2. vision tower gave {visual.shape[0]} tokens = {T} slices x {S}&quot;)</pre>
+<p><strong>What just happened.</strong> This is the first cut. We call the eye on its own and stop, which <code>generate()</code> never lets you do.</p>
+<pre>visual      3,744 rows x 2,048 numbers      one row per visual token
+T           32                              slices
+S           117                             tokens in one slice</pre>
+<p>The rows come out slice by slice: the first 117 rows are slice 0, the next 117 are slice 1, and so on. From this line onward the video is just an array of numbers in our hands.</p>
+<h2>Step 3: ask the model where every token sits</h2>
+<pre>seconds = inputs.get(&quot;second_per_grid_ts&quot;)
+if hasattr(seconds, &quot;to&quot;):
+    seconds = seconds.to(dev)
+with torch.no_grad():
+    positions, _ = model.get_rope_index(
+        input_ids=input_ids, image_grid_thw=None, video_grid_thw=grid,
+        second_per_grid_ts=seconds, attention_mask=inputs[&quot;attention_mask&quot;],
+    )                                    # (3, 1, sequence length)
+slots = (input_ids[0] == model.config.video_token_id).nonzero().flatten()
+first, last = int(slots[0]), int(slots[-1])
+assert last - first + 1 == visual.shape[0], &quot;placeholders and tokens disagree&quot;
+visual_pos = positions[:, 0, first:last + 1].reshape(3, T, S)
+print(f&quot;3. the video sits in slots {first}..{last}; &quot;
+      f&quot;slice times = {visual_pos[0, :, 0].tolist()[:5]} ...&quot;)</pre>
+<p><strong>What just happened.</strong> Every position in the prompt needs three numbers: time, row and column. We do not work them out ourselves. <code>get_rope_index</code> is the model's own function for this, so our numbers cannot disagree with the model's.</p>
+<ul><li><strong>Text tokens</strong> simply count up, and all three numbers are the same.</li><li><strong>Video tokens</strong> get a real time, row and column.</li></ul>
+<p>Then we find the seats: <code>slots</code> is every place in the prompt holding the placeholder id. <code>first</code> and <code>last</code> are where the video starts and ends. The printed slice times start at the seat number of the video, not at 0; subtract the first one and the video's own timeline appears.2.</p>
+<p><em>The <code>assert</code> is a safety check: the number of seats must equal the number of tokens the eye produced.</em></p>
+<h2>Step 4: compress</h2>
+<pre>def compress(keep):
+    keep = max(1, min(keep, T))
+    slices = visual.float().reshape(T, S, -1)
+    runs = torch.arange(T, device=dev).tensor_split(keep)
+    small = torch.stack([slices[run].mean(dim=0) for run in runs])    # (keep, S, 2048)
+    small_pos = visual_pos[:, :keep, :]      # timestamps of the first `keep` slices
+    return small.reshape(keep * S, -1).to(model.dtype), small_pos.reshape(3, keep * S)</pre>
+<p><strong>What just happened.</strong> This is the whole of "token compression" in a few lines, and the model is not involved.</p>
+<pre>reshape     3,744 x 2,048   -&gt;   32 x 117 x 2,048       a stack of 32 slices
+split       32 slices into `keep` equal runs
+average     each run, position by position             same row and column only
+result      keep x 117 tokens                           keep = 1  -&gt;  117 tokens</pre>
+<p>For the timestamps it takes those of the first <code>keep</code> slices. That is one of three defensible rules; the paper does not say which it uses.</p>
+<p><em>The only difference in the real harness: <code>cosine_merge</code> chooses the runs by similarity instead of making them equal. Everything else in this file is the same idea.</em></p>
+<h2>Step 5: splice the video back into the prompt</h2>
+<pre>def splice(small, small_pos):
+    before = embed_text(input_ids[0, :first])
+    after = embed_text(input_ids[0, last + 1:])
+    sequence = torch.cat([before, small, after]).unsqueeze(0)
+
+    start = int(small_pos.max()) + 1         # text resumes one past the video
+    after_pos = torch.arange(start, start + after.shape[0], device=dev).expand(3, -1)
+    pos = torch.cat([positions[:, 0, :first], small_pos, after_pos], dim=1)
+    return sequence, pos.unsqueeze(1)</pre>
+<p><strong>What just happened.</strong> We rebuild the prompt as vectors, with our tokens sitting where the placeholders were.</p>
+<figure><img src="img/fig04.png" alt="Before: text, then 3,744 placeholder seats, then the question. After: text, then our 117 visual vectors, then the question." width="788" height="193"></figure>
+<ul><li><code>before</code> and <code>after</code> are text, so their ids go through the embedding table to become vectors.</li><li><code>small</code> is already vectors. Visual tokens never were ids.</li><li><code>torch.cat</code> glues the three pieces in order.</li></ul>
+<p>The positions are glued the same way. Text before the video keeps its positions. Our tokens bring theirs. Text after the video continues from <strong>one past the largest video position</strong>, which is the model's own rule.</p>
+<h2>Step 6: run only the language model</h2>
+<pre>def one_call(vectors, pos, cache):
+    out = language_model(
+        inputs_embeds=vectors, position_ids=pos,
+        past_key_values=cache, use_cache=True, return_dict=True,
+    )
+    scores = to_vocabulary(out.last_hidden_state[:, -1:, :])[0, -1]
+    return scores, out.past_key_values
+
+
+def answer(sequence, pos, max_new_tokens=32):
+    stop = model.generation_config.eos_token_id
+    stop = set(stop if isinstance(stop, (list, tuple)) else [stop])
+    words = []
+    with torch.no_grad():
+        scores, cache = one_call(sequence, pos, None)            # prefill
+        token = scores.argmax()
+        next_pos = int(pos.max()) + 1
+        for _ in range(max_new_tokens):                          # decode
+            if int(token) in stop:
+                break
+            words.append(int(token))
+            here = torch.full((3, 1, 1), next_pos, dtype=torch.long, device=dev)
+            scores, cache = one_call(embed_text(token.view(1, 1)), here, cache)
+            token = scores.argmax()
+            next_pos += 1
+    return processor.tokenizer.decode(words, skip_special_tokens=True).strip()</pre>
+<p><strong>What just happened.</strong> The second cut. We call the brain directly.</p>
+<p>The key is one argument: <code>inputs_embeds=</code>. The language model normally takes token ids, but it also accepts ready-made vectors. That is the door that makes the whole trick possible.</p>
+<pre>one_call    run the brain on some vectors, keep its memory (the cache),
+            and turn its last state into a score for every word
+
+answer      PREFILL   one_call on the whole sequence, once
+            DECODE    take the top word -&gt; one_call on just that word -&gt; repeat
+                      each new word gets the next position number</pre>
+<p>This is the prefill-then-decode loop from Part 2. It is written by hand because <code>generate()</code> throws away the positions we built in step 5.</p>
+<h2>Step 7: the check, three ways</h2>
+<pre>with torch.no_grad():
+    out = model.generate(
+        **inputs, max_new_tokens=32, do_sample=False, repetition_penalty=1.0,
+        temperature=None, top_p=None, top_k=None,
+    )
+stock = processor.tokenizer.decode(
+    out[0, input_ids.shape[1]:], skip_special_tokens=True
+).strip()
+
+by_hand = answer(*splice(*compress(T)))             # nothing merged
+keep = max(1, min(args.keep, T))
+squeezed = answer(*splice(*compress(keep)))         # merged
+
+print()
+print(f&quot;A. generate(), untouched        {T * S:&gt;5} tokens: {stock!r}&quot;)
+print(f&quot;B. by hand, nothing merged      {T * S:&gt;5} tokens: {by_hand!r}&quot;)
+print(f&quot;C. by hand, {T} slices -&gt; {keep:&lt;2}       {keep * S:&gt;5} tokens: {squeezed!r}&quot;)
+print()
+print(&quot;A and B match: the hand-built pipeline is faithful.&quot; if stock == by_hand
+      else &quot;A and B DIFFER: the hand-built pipeline is wrong somewhere.&quot;)</pre>
+<p><strong>What just happened.</strong> The same question is answered three ways.</p>
+<figure><img src="img/fig05.png" alt="figure" width="788" height="158"></figure>
+<p>B is the reason you can believe C. Without B, a different answer in C could come from the compression or from a mistake in our plumbing, and you could not tell which.</p>
+<h2>Why you can believe the result</h2>
+<p>Rebuilding a pipeline by hand means you own every mistake in it. So the harness never reports a compressed number without also reporting an uncompressed one produced the same way:</p>
+<figure><img src="img/fig06.png" alt="Three kinds of row: stock, identity and compressed" width="788" height="158"></figure>
+<p>If <code>identity</code> and <code>stock</code> disagree, our code is changing the answer before any compression happens, and no other row can be trusted. On a 1,580-question benchmark run they matched word for word on every single question.</p>
+<p>The second check is that the positions reach the model at all. These numbers are worth keeping in mind. They are the largest change inside the model when we disturb the positions:</p>
+<pre>feed the same input twice        0.00     no noise
+zero every position              8.37     positions matter a lot
+zero only rows and columns       0.75
+reverse only the timeline        2.00     time order matters too</pre>
+<p>Destroying every position changes the model's internal state by 8.37; feeding the same input twice changes it by nothing. That gap is the proof the earlier version was missing.</p>
+<h2>What this is a piece of</h2>
+<p>The splice is step 2 and 3 of a larger loop. The rest exists to turn it into measurements:</p>
+<figure><img src="img/fig07.png" alt="The pipeline from a video clip to one row of results: the vision tower produces slices of tokens, the compressor plans which slices to group, the plan is applied with a timestamp policy, the language model answers, the answer is graded and written as one row" width="788" height="687"><figcaption>The sweep repeats the middle steps for every compression ratio, on every question, and writes one row each time.</figcaption></figure>
+<h2>Running it</h2>
+<pre>python scripts/minimal_splice.py --video clip.mp4 --keep 1</pre>
+<p>It prints three answers: the library's own, ours with nothing merged, and ours with the whole clip merged into a single slice. The first two must match. Then try <code>--keep 4</code> and <code>--keep 16</code>, and ask a question about the order of events rather than what is in the frame, and watch where the answers start to drift.</p>
+<h2>Check yourself</h2>
+<p>Three questions. Answers below.</p>
+<ol>
+<li><b>The door.</b> Which single argument lets you give a language model your own vectors instead of token ids?</li>
+<li><b>The seats.</b> A clip gives 32 slices of 117 tokens. You merge it down to 2 slices. How many vectors go into the sequence, and how many placeholder seats did the original prompt have?</li>
+<li><b>Trust.</b> Your hand-built run with nothing merged disagrees with the library's own output. Is the compressed run still worth reading? Why?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li><code>inputs_embeds</code>. The model normally takes token ids and looks them up, but it also accepts ready-made vectors, which is the whole opening.</li>
+<li>234 vectors go in (2 × 117). The original prompt had 3,744 placeholder seats, one per uncompressed visual token, and all of them are replaced by those 234.</li>
+<li>No. A difference in the compressed run could come from the compression or from a mistake in the hand-built pipeline, and there is no way to tell which. Fix the uncompressed case first; it costs nothing to check and it is the only thing that makes the rest meaningful.</li>
+</ol>
+<h2>What comes next</h2>
+<p>With the splice working and the control passing, the question becomes empirical: how much accuracy does compression actually cost, and on which kinds of question? That is the next post.</p>
+</article>
+</body>
+</html>
