@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Training a model to survive compression: GRPO, C-GRPO, and what the gain really is</title>
+<meta name="description" content="Why compressed video models are trained with reinforcement learning rather than supervised fine-tuning, how GRPO and C-GRPO work, a case where the extra reward term cancels out, and what a reported 17-point gain may actually measure. Part 6 of a series.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>Training a model to survive compression: GRPO, C-GRPO, and what the gain really is</h1>
+<p class="sub">Compression costs accuracy, so the method trains the model afterwards to win it back. Here is what that training is, a problem with the specific version proposed, and why a 17-point gain may be measuring something other than video understanding.</p>
+<p><em>A six-part series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <a href="../part5/">Part 5, what compression costs</a> · <strong>Part 6, training afterwards</strong>. The paper is MARC (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>); the harness is at <a href="https://github.com/jalaj-mistiai/vtoken-compress">github.com/jalaj-mistiai/vtoken-compress</a>.</em></p>
+<p>The previous post measured the damage: squeezing a clip to 120 visual tokens costs 9.7 accuracy points overall, and 22.7 on questions about the order of events. The paper that introduced this compression knows it costs something, and its answer is to train the model afterwards to win the loss back — with reinforcement learning, not ordinary fine-tuning.</p>
+<p>This post is what that training is, why it has the shape it does, and a problem with the specific version the paper proposes. It ends with what my own measurements suggest the training may mostly be doing, which is not what you would assume.</p>
+<h2>Why not just train on the right answer?</h2>
+<p>Ordinary supervised training needs a <strong>gold answer</strong>: the correct next token, whose probability you push up. But consider what MARC actually wants to optimise:</p>
+<pre>goal: &quot;answer as well from 120 tokens as you did from 3,840&quot;
+
+there is no gold token sequence for that.
+you cannot write down the correct reasoning paragraph.
+you can only LOOK at an answer and say: right, or wrong.</pre>
+<p>That is the signature of a reinforcement learning problem: <strong>no demonstration, only a verdict.</strong> RL's whole trick is turning a verdict into a gradient.</p>
+<blockquote><p><strong>&quot;But we already know the correct answer — why not just train on it?&quot;.</strong> The objection every engineer raises first here, and the answer is one line: <strong>SFT uses the ground truth as a TARGET to copy. RL uses it as a JUDGE to score.</strong> Same information, entirely different job. In SFT the gold string is fed into the model and the loss compares against it. In RL the gold answer never enters the model at all — it sits outside, in the scorer.</p></blockquote>
+<figure><img src="img/fig01.png" alt="Side by side comparison: in supervised fine-tuning the ground truth is fed into the model and used as the target of the loss, while in GRPO the model generates its own answers and the ground truth is used only by the scorer" width="788" height="608"></figure>
+<p>Three consequences of that difference, in order of how much they matter:</p>
+<figure><img src="img/fig02.png" alt="figure" width="788" height="228"></figure>
+<p>The first row is the one to remember. SFT's loss can be fully minimised by a model that never looked at the pixels. A reward computed from correctness across <em>both</em> yes-cases and no-cases cannot. That is the real reason MARC needs RL and not more supervised data: the whole point is to force the model to actually read the merged tokens, and only an outcome-based signal can insist on that.</p>
+<h2>GRPO: sample, score, reweight</h2>
+<pre>1. SAMPLE    let the model produce several answers to the same prompt
+2. SCORE     check each one — right/wrong, well-formatted or not
+3. REWEIGHT  make the good ones more likely, the bad ones less likely</pre>
+<p>Step 3 is the only subtle one. "Make this answer more likely" means: increase the probability the model assigns to the tokens it actually chose, in that order, given that prompt. That is a perfectly ordinary gradient — the novelty is that <em>the model's own sample</em> is the target, weighted by how good it turned out to be.</p>
+<figure><img src="img/fig03.png" alt="The RL loop: one prompt produces eight sampled answers, each is scored, scores become advantages above and below the group mean, and the policy is updated" width="788" height="339"></figure>
+<h3>Why greedy decoding destroys GRPO</h3>
+<p>Run the group greedily and every rollout is byte-identical. Follow that through the arithmetic of the next section:</p>
+<pre>rewards   r = [1, 1, 1, 1, 1, 1, 1, 1]     all eight are the same string
+mean      μ = 1.0
+std       σ = 0.0
+advantage Aᵢ = (rᵢ − μ) / σ = 0 / 0            undefined — in code, a NaN or a clamped zero
+
+gradient contribution from this prompt: NOTHING.</pre>
+<p>Eight forward passes, eight scored answers, and not one bit of learning signal. The group only teaches when its members <em>disagree</em>, because the entire signal is "better or worse than my own alternatives". Identical alternatives carry no comparison.</p>
+<blockquote><p><strong>The deeper reason, worth being able to state.</strong> Diversity is the visible reason. The structural one is that a policy gradient needs <strong>log π(a | s)</strong> — the log-probability the policy assigned to the action it actually took. That quantity only means something when the action was <em>drawn from</em> the policy. Greedy decoding doesn't draw; it reports an argmax, which carries no notion of "this was one option among others with these probabilities". So sampling is not a trick for getting variety — it is the thing that makes the output an <em>action taken by a policy</em>, which is the only object a policy gradient can act on.</p></blockquote>
+<h3>One prefill, eight decodes</h3>
+<p>The eight rollouts share everything up to the moment generation begins, which is what makes G = 8 affordable:</p>
+<figure><img src="img/fig04.png" alt="One prompt is prefilled once and its KV cache is shared by eight decode branches, each sampling its own tokens and receiving its own reward" width="788" height="339"></figure>
+<h3>The baseline: why you subtract the mean</h3>
+<p>If every reward is positive, every sample gets pushed up, and the model learns only noise. What matters is <strong>better than what?</strong> — so you subtract a baseline. Classic RL trains a second network (a "value model") to predict the expected reward. GRPO's insight: <em>don't</em>. Sample a group from the same prompt and use the group's own mean.</p>
+<pre>A_i = (R_i − mean(R)) / std(R)        the group&#x27;s own statistics ARE the baseline</pre>
+<p>That deletes an entire network from the training setup — less memory, fewer moving parts, no value-model error to debug. It is the main reason GRPO spread so fast.</p>
+<h3>Worked: one group of eight</h3>
+<p>Eight sampled answers; reward = 1.0 for a correct answer, +0.1 for correct formatting:</p>
+<figure><img src="img/fig05.png" alt="figure" width="788" height="359"></figure>
+<p><em>mean = 0.55, std = 0.5025. Check a1: (1.1 − 0.55) / 0.5025 = 1.095 ✓. Advantages sum to ~0 by construction — half the group is pushed up, half down, every single step.</em></p>
+<h3>Two safety rails, inherited from PPO</h3>
+<pre>L = E[ clip( π_θ(o|q) / π_old(o|q),  1−ε,  1+ε ) · A ]  −  β · KL(π_θ ‖ π_ref)
+            └──────────── rail 1 ────────────┘         └──── rail 2 ────┘</pre>
+<ul><li><strong>Rail 1 — the clipped ratio.</strong> The fraction says how much more likely this answer has become since the samples were drawn. Clipping it caps how far one update can move: a sample that looks fantastic cannot drag the model somewhere unrecoverable on the strength of one lucky draw.</li><li><strong>Rail 2 — the KL leash.</strong> A penalty for drifting from a frozen reference copy of the model (β = 0.04 in MARC). Without it, RL happily destroys general ability while chasing the reward — a model that answers benchmarks and nothing else.</li></ul>
+<h2>What C-GRPO adds, and the hole in it</h2>
+<p>Plain GRPO rewards <em>correctness</em>. MARC wants something narrower: the compressed model should match <strong>its own uncompressed self</strong>. So each training sample is run twice:</p>
+<pre>a_full  = mean reward over 8 answers from the 64-frame input    &quot;teacher&quot;
+a_comp  = mean reward over 8 answers from the ~120-token input  &quot;student&quot;
+
+(6)  η   = a_comp / a_full                 retention ratio
+(7)  r_c = α · max(0, η − τ),  τ = 0.6     bonus only above 60% retention
+(8)  R_i = r_i + 1[correct] · r_c          gated: only correct answers collect it</pre>
+<p>Same weights both times — the "teacher" is just the model with more input. Self-distillation through rewards rather than through logits.</p>
+<figure><img src="img/fig06.png" alt="figure" width="788" height="158"></figure>
+<p>τ is a floor, not a target: below 60% retention the bonus is exactly zero, so there is no reward for being slightly-less-terrible. The paper's ablation puts τ = 0.6 marginally ahead of 0.4 and 0.8 (42.20 vs 41.34 and 41.40) — differences small enough, on single runs, that you should not read much into the ordering.</p>
+<p>Advantages are z-scored <em>within each group</em>. So watch what happens when you add a constant bonus c to every correct answer in a binary-reward group:</p>
+<figure><img src="img/fig07.png" alt="figure" width="788" height="118"></figure>
+<blockquote><p><strong>Identical. The bonus cancelled completely.</strong> Standardising removes any constant added to one whole class of outcomes. With strictly binary rewards, <strong>r_c has no effect on the gradient whatsoever</strong> — it shifts the mean and the standard deviation in exactly compensating ways. It can only matter when rewards take more than two values (a format reward varying independently, or partial credit on numeric / OCR / free-form answers), or if the two groups were normalised jointly. The paper does not say which applies, and α is never reported.</p></blockquote>
+<p>This is not a reason to dismiss the paper — MARC's results are real. It is a reason to be precise about <em>which part</em> of it is doing the work: the retrieval and the RL training are well evidenced; the specific retention bonus is not.</p>
+<h2>Reading the results table</h2>
+<p>The headline is "42.20 vs 42.21 — identical accuracy at 4.71% of the tokens." Take it apart:</p>
+<figure><img src="img/fig08.png" alt="figure" width="788" height="198"></figure>
+<p>Two further things the table will tell you if you read column by column rather than row by row:</p>
+<ul><li><strong>TempCompass jumps 38 → 55 in every trained row</strong>, including SFT without VMR. That gain is from <em>training</em> — instruction-following on a small model — not from compression or retrieval. It lifts MARC's mean by roughly 3 points on its own.</li><li><strong>VideoMME falls 53.55 → 39.44.</strong> Long videos lose their evidence chain at top-3 and one slice. The authors are open about this, and Appendix A.4 explains it properly.</li></ul>
+<h2>What the training may actually be doing</h2>
+<p>Here is where my own measurements complicate the story. The paper reports 38.05 for the untrained model on TempCompass and 55.34 for the trained, compressed one — a 17-point gain that reads as the training repairing the damage compression did.</p>
+<p>But <a href="../part5/">Part 5</a> found that this same untrained checkpoint, on the same 1,580 questions, scores anywhere from 14.5 to 62.4 depending on the prompt, how the answer is read, and one decoding flag. Two numbers from that range matter here:</p>
+<ul><li>The untrained model follows the paper's required answer format — a letter inside <code>&lt;answer&gt;</code> tags — on only <strong>59%</strong> of questions. Answers that skip the tags are right about as often as answers that use them, so a scorer reading only the tagged ones discards 41% of correct work.</li><li>Read generously rather than strictly, that untrained model scores <strong>56.1</strong> — level with the paper's trained result of 55.34.</li></ul>
+<p>Look again at the reward being optimised. One term is correctness. Another is a formatting bonus. Training on a few thousand samples with that reward will certainly teach a 3B model to emit the tags reliably — and on this benchmark, that alone is worth tens of points.</p>
+<p>So the honest reading of 38 → 55 is that it contains two things that have not been separated: the model learning to see better from compressed tokens, and the model learning to answer in the form the scorer rewards. Nothing here says the first did not happen. It says the paper's numbers cannot tell you how much of it did.</p>
+<blockquote><p><strong>The experiment that would settle it.</strong> Report accuracy per question category before and after training, scored the same way, with format compliance reported separately. If training recovers <em>order</em> and <em>attribute change</em> — the two categories compression actually destroys — it is repairing video understanding. If it lifts every category evenly while compliance goes from 59% to near 100%, it is mostly teaching the format. One run, one table, and the question is answered.</p></blockquote>
+<h2>A checklist for any efficiency paper</h2>
+<p>Generalise it. Run this against any efficiency paper you read from now on:</p>
+<ol><li><strong>Is the baseline the same system minus one thing?</strong> If the method bundles two changes and the baseline has neither, the headline measures the bundle.</li><li><strong>Did the baselines get the same advantages?</strong> MovieChat and VidCom² ran without VMR and without training.</li><li><strong>Is there an ablation for the headline contribution itself?</strong> No GRPO-with-α=0 run exists, so C-GRPO's own contribution is unmeasured.</li><li><strong>How many seeds?</strong> Single runs; differences under a point are reported as findings.</li><li><strong>Is the efficiency gain fundamental or an artefact of the harness?</strong> A share of the 72% memory saving is the full-position logits tensor, which production serving does not materialise.</li><li><strong>What does the method's own appendix admit?</strong> Usually the most valuable page in the paper.</li></ol>
+<blockquote><p><strong>What is solid in MARC.</strong> Retrieve-then-compress is a sound ordering. The retrieval gains on multi-clip benchmarks are large and plausible. The latency-scaling story is physically right and gets <em>better</em> with longer input (58% at 512 frames). And the authors document their long-video failure honestly. Treat it as strong evidence for "retrieve first, compress second" and weak evidence for "C-GRPO specifically".</p></blockquote>
+<h2>Check yourself</h2>
+<p>Three questions. Answers below.</p>
+<ol>
+<li><b>Why sample at all?</b> You already know the correct answer to every training question. So why
+generate eight answers and score them, instead of training directly on the right one?</li>
+<li><b>Why subtract the mean?</b> What does the advantage do that the raw reward does not?</li>
+<li><b>The hole.</b> What does C-GRPO add on top of GRPO, and why might it have no effect whatsoever?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>Because the goal is not to reproduce a particular answer, it is to answer as well from 120 tokens as
+the model did from 3,840. Supervised training feeds the correct answer in as it teaches, so a model can
+minimise that loss while barely using the video. Sampling forces the model to produce answers from the
+compressed input it will actually have, and then grades those.</li>
+<li>It turns an absolute score into a relative one. If every answer in a group earns a positive reward,
+every one gets pushed up and the model learns nothing but noise. Subtracting the group mean makes the
+signal "better or worse than my other attempts at this question", which is the only part that carries
+information. It also removes the need for a separate value network.</li>
+<li>C-GRPO adds a bonus when the compressed model's score stays close to what the same model scores with
+the full input — self-distillation through the reward. The hole is that advantages are standardised
+within each group, and standardising removes any constant added to the whole group. Where the bonus
+applies uniformly, it cancels exactly and changes nothing.</li>
+</ol>
+<h2>Where this leaves the series</h2>
+<p>Three claims from six posts, stated flatly enough to argue with:</p>
+<ul>
+<li>Compression to 120 tokens costs <strong>9.7 points</strong>, and the loss is not spread evenly
+&mdash; it sits almost entirely in questions about <em>order</em> (&minus;22.7) and
+<em>attribute change</em> (&minus;18.9). An average alone tells you nothing about whether a
+compression scheme is usable for your task.</li>
+<li><strong>Merging frames is not measurably better than dropping them</strong> at any ratio I
+tested. Paired across the same 1,580 questions, every interval contains zero.</li>
+<li><strong>The scorer moves the number further than the compression does.</strong> One checkpoint,
+one benchmark, one set of questions: 14.5 to 62.4, depending on the prompt, how the answer is read,
+and one decoding flag no paper mentions.</li>
+</ul>
+<p>The one thing I did not run is the training itself, and that is arithmetic rather than an
+oversight. GRPO holds a 3B policy, a frozen reference copy for the KL term, and Adam states in
+memory while eight rollouts per prompt are in flight &mdash; well past the 24&nbsp;GB card every
+measurement in this series ran on. The generation bill alone is more than an order of magnitude
+above the entire Part&nbsp;5 sweep, before a single gradient step. Days on several cards, not a
+night on one.</p>
+<p>Which is why the format question above is worth stating precisely rather than waving at. It is
+a narrow experiment: one training run, then accuracy per category and format compliance reported
+separately, before and after. The harness already does the second half &mdash; the per-category
+grader and the three scorers have been in it since Part&nbsp;5. What is missing is the training
+loop and the cards to run it on. That is the next thing I will add, and the table it produces is
+one no paper in this space currently publishes.</p>
+</article>
+</body>
+</html>
