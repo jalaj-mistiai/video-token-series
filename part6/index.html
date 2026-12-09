@@ -125,10 +125,30 @@ within each group, and standardising removes any constant added to the whole gro
 applies uniformly, it cancels exactly and changes nothing.</li>
 </ol>
 <h2>Where this leaves the series</h2>
-<p>Six posts: how a video becomes tokens, what those tokens cost, how they are removed, how to do it in
-code, what it costs in accuracy, and what the training afterwards does. The measurement is done and
-reproducible. The open question — how much of a trained model's gain is understanding and how much is
-format — is one anybody with a GPU can now answer, using the harness this series was built on.</p>
+<p>Three claims from six posts, stated flatly enough to argue with:</p>
+<ul>
+<li>Compression to 120 tokens costs <strong>9.7 points</strong>, and the loss is not spread evenly
+&mdash; it sits almost entirely in questions about <em>order</em> (&minus;22.7) and
+<em>attribute change</em> (&minus;18.9). An average alone tells you nothing about whether a
+compression scheme is usable for your task.</li>
+<li><strong>Merging frames is not measurably better than dropping them</strong> at any ratio I
+tested. Paired across the same 1,580 questions, every interval contains zero.</li>
+<li><strong>The scorer moves the number further than the compression does.</strong> One checkpoint,
+one benchmark, one set of questions: 14.5 to 62.4, depending on the prompt, how the answer is read,
+and one decoding flag no paper mentions.</li>
+</ul>
+<p>The one thing I did not run is the training itself, and that is arithmetic rather than an
+oversight. GRPO holds a 3B policy, a frozen reference copy for the KL term, and Adam states in
+memory while eight rollouts per prompt are in flight &mdash; well past the 24&nbsp;GB card every
+measurement in this series ran on. The generation bill alone is more than an order of magnitude
+above the entire Part&nbsp;5 sweep, before a single gradient step. Days on several cards, not a
+night on one.</p>
+<p>Which is why the format question above is worth stating precisely rather than waving at. It is
+a narrow experiment: one training run, then accuracy per category and format compliance reported
+separately, before and after. The harness already does the second half &mdash; the per-category
+grader and the three scorers have been in it since Part&nbsp;5. What is missing is the training
+loop and the cards to run it on. That is the next thing I will add, and the table it produces is
+one no paper in this space currently publishes.</p>
 </article>
 </body>
 </html>
