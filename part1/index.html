@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Video token math: how a 64-second clip becomes 3,840 tokens</title>
-<meta name="description" content="Follow one camera frame from pixels to LLM tokens in Qwen2.5-VL, then scale it up to a video. Part 1 of a series on video token compression. Next: <a href="../part2/">Part 2: what video tokens cost</a>.">
+<meta name="description" content="Follow one camera frame from pixels to LLM tokens in Qwen2.5-VL, then scale it up to a video. Part 1 of a six-part series on video token compression.">
 <style>
 body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
 article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
@@ -22,8 +22,8 @@ blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;fo
 <body>
 <article>
 <h1>Video token math: how a 64-second clip becomes 3,840 tokens</h1>
-<p class="sub">Serving vision-language models (VLMs) on video turns pixels into billed compute. Before compression, retrieval or reinforcement learning (GRPO, C-GRPO) can save you money, you need one baseline number that you can work out by hand: <em>how many tokens does this video cost?</em> We will follow one real CCTV frame from pixels to LLM tokens, then scale it up to a full clip. What those tokens cost in GPU time and memory is the subject of Part 2.</p>
-<p><em>Part 1 of a series on video token compression. The worked example uses Qwen2.5-VL with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
+<p class="sub">Serving vision-language models (VLMs) on video turns pixels into billed compute. Before compression, retrieval or reinforcement learning can save you money, you need one baseline number that you can work out by hand: <em>how many tokens does this video cost?</em> We will follow one real CCTV frame from pixels to LLM tokens, then scale it up to a full clip. What those tokens cost in GPU time and memory is the subject of Part 2.</p>
+<p><em>A six-part series on video token compression: <strong>Part 1, video token math</strong> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <a href="../part5/">Part 5, what compression costs</a>. The worked example uses Qwen2.5-VL with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
 <h2>What is a token?</h2>
 <p>An LLM never sees letters or pixels. It sees a <strong>sequence of vectors</strong>, one per token, and does all its work on that sequence. For text, a tokenizer chops the sentence into pieces, and each piece is looked up in a table to get its vector.</p>
 <figure><img src="img/fig01.png" alt="figure" width="788" height="216"></figure>

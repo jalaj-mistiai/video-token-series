@@ -23,7 +23,7 @@ blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;fo
 <article>
 <h1>Opening a vision-language model: editing visual tokens by hand</h1>
 <p class="sub">To measure what token compression costs, you have to change the tokens. That means splitting a VLM at the joint between its vision tower and its language model, and proving you did not break anything on the way.</p>
-<p><em>Part 4 of a series on video token compression. Earlier: <a href="../part1/">Part 1, video token math</a>, <a href="../part2/">Part 2, what video tokens cost</a>, <a href="../part3/">Part 3, how MARC removes tokens</a>. The model is Qwen2.5-VL-3B.</em></p>
+<p><em>A six-part series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <strong>Part 4, opening the model</strong> · <a href="../part5/">Part 5, what compression costs</a>. The model is Qwen2.5-VL-3B. The harness is on <a href="https://github.com/jalaj-mistiai/vtoken-compress">GitHub</a>.</em></p>
 <p>I wanted to know what video token compression actually costs, so I had to do something the libraries do not expose: reach inside a vision-language model and change the visual tokens before the language model reads them.</p>
 <p>The first version appeared to work. The model gave sensible answers. Nothing crashed, nothing warned. It was also completely wrong: the library was silently discarding the position information I was passing in, so the model was reading the video with no idea where or when anything happened, and answering plausibly anyway.</p>
 <p>The only clue was indirect. I was comparing three different rules for timestamping a merged frame, and all three produced <em>exactly</em> the same text. Three different inputs cannot give identical output unless the thing you are changing is being ignored.</p>
@@ -212,7 +212,25 @@ reverse only the timeline        2.00     time order matters too</pre>
 <figure><img src="img/fig07.png" alt="The pipeline from a video clip to one row of results: the vision tower produces slices of tokens, the compressor plans which slices to group, the plan is applied with a timestamp policy, the language model answers, the answer is graded and written as one row" width="788" height="687"><figcaption>The sweep repeats the middle steps for every compression ratio, on every question, and writes one row each time.</figcaption></figure>
 <h2>Running it</h2>
 <pre>python scripts/minimal_splice.py --video clip.mp4 --keep 1</pre>
-<p>It prints three answers: the library's own, ours with nothing merged, and ours with the whole clip merged into a single slice. The first two must match. Then try <code>--keep 4</code> and <code>--keep 16</code>, and ask a question about the order of events rather than what is in the frame, and watch where the answers start to drift.</p>
+<p>On a three-second basketball clip, asked only whether there is a person in it:</p>
+<pre>1. prompt is 389 tokens long, grid = [3, 16, 30]
+2. vision tower gave 360 tokens = 3 slices x 120
+3. the video sits in slots 15..374; slice times = [15, 19, 24] ...
+
+A. generate(), untouched     360 tokens: &#x27;Yes, there is a person in the video. The person is
+                                          playing basketball and is seen holding a basketball
+                                          and dunking it into the hoop.&#x27;
+B. by hand, nothing merged   360 tokens: &#x27;Yes, there is a person in the video. The person is
+                                          playing basketball and is seen holding a basketball
+                                          and dunking it into the hoop.&#x27;
+C. by hand, 3 slices -&gt; 1    120 tokens: &#x27;Yes, there is a person in the video. The person is
+                                          playing basketball and is seen shooting the ball
+                                          into the hoop.&#x27;
+
+A and B match: the hand-built pipeline is faithful.</pre>
+<p>A and B are identical, which is the point of the exercise. C is the interesting one. The compressed answer is just as fluent and just as confident, and it has quietly lost the action: <em>dunking</em> became <em>shooting</em>. This clip comes from a benchmark whose own ground truth for it is "dunking a basketball", so the vaguer verb is the wrong one.</p>
+<p>Nothing in the output marks that as a degraded answer. It reads perfectly well. That is what makes measuring the cost of compression worth doing properly, and it is the subject of the next post.</p>
+<p>Try <code>--keep 4</code> and <code>--keep 16</code> too, and ask about the order of events rather than what is in the frame, which is where the answers drift furthest.</p>
 <h2>Check yourself</h2>
 <p>Three questions. Answers below.</p>
 <ol>

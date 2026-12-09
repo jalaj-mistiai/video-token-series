@@ -23,7 +23,7 @@ blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;fo
 <article>
 <h1>What video tokens cost: prefill, decode and the KV cache</h1>
 <p class="sub">Part 1 counted the tokens: a 64-second clip is 3,840 of them. This part follows them into the language model to see what each one costs in time and in memory, using a model small enough to draw in full.</p>
-<p><em>Part 2 of a series on video token compression. <a href="../part1/">Part 1</a> covers the token arithmetic used here. The worked example uses Qwen2.5-VL-3B with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
+<p><em>A six-part series on video token compression: <a href="../part1/">Part 1, video token math</a> · <strong>Part 2, what video tokens cost</strong> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <a href="../part5/">Part 5, what compression costs</a>. The worked example uses Qwen2.5-VL-3B with the settings of the MARC paper (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>).</em></p>
 <h2>The LLM has one door: a sequence</h2>
 <p>The LLM cannot be handed "a video and a question". It accepts exactly one thing: a sequence of 2,048-wide vectors, in order. So the processor assembles everything into one line, with special marker tokens telling the model where vision begins and ends:</p>
 <figure><img src="img/fig01.png" alt="figure" width="788" height="209"></figure>

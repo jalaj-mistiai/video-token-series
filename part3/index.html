@@ -23,7 +23,7 @@ blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;fo
 <article>
 <h1>How MARC removes video tokens, and what the paper leaves unstated</h1>
 <p class="sub">Parts 1 and 2 counted the tokens and priced them. This part looks at the method that removes them: retrieve the relevant clips, then merge their frames. It also reads the paper closely enough to list what it does not tell you.</p>
-<p><em>Part 3 of a series on video token compression. Earlier: <a href="../part1/">Part 1, video token math</a> and <a href="../part2/">Part 2, what video tokens cost</a>. The paper is MARC (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>); the numbers quoted are from its third version.</em></p>
+<p><em>A six-part series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <strong>Part 3, how MARC removes tokens</strong> · <a href="../part4/">Part 4, opening the model</a> · <a href="../part5/">Part 5, what compression costs</a>. The paper is MARC (<a href="https://arxiv.org/abs/2510.07915">arXiv 2510.07915</a>); the numbers quoted are from its third version.</em></p>
 <h2>The whole pipeline on one page</h2>
 <p>Two stages. Retrieval decides <em>which</em> parts of the video the model sees. Compression decides <em>how many tokens</em> those parts cost. C-GRPO, covered later in this series, is a training method for the LLM, so it does not appear at inference time except as the weights it produced.</p>
 <h3>Where every number comes from, end to end</h3>
@@ -104,7 +104,7 @@ A contributed 12.5%.  D contributed 50%.  Same number of frames, 4× the influen
 <li>A merged frame could then mix moments from different parts of the clip. It would no longer cover one stretch of time, so it could not be given a meaningful timestamp, and the order of events would be lost.</li>
 </ol>
 <h2>What comes next</h2>
-<p>The remaining parts cover how the model is trained after compression, how to do the merge yourself in code, and what compression costs when you measure it.</p>
+<p>The next post does this merge in code, on a real model, with the controls that prove the result is real. After that: what it costs, measured on 1,580 benchmark questions.</p>
 </article>
 </body>
 </html>
