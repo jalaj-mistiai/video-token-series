@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>What video token compression actually costs</title>
+<meta name="description" content="Measuring training-free visual token compression on 1,580 benchmark questions: where the accuracy goes, why a blind baseline is essential, and how prompt and scorer can reverse the sign of a result. Part 5 of a series.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>What video token compression actually costs</h1>
+<p class="sub">Squeezing a video from 670 visual tokens to 120 costs about 10 accuracy points on average. The average is the wrong number to look at: one category loses 22 points, another loses nothing because it never worked in the first place.</p>
+<p><em>Part 5 of a series on video token compression. Earlier: <a href="../part1/">Part 1, video token math</a>, <a href="../part2/">Part 2, what video tokens cost</a>, <a href="../part3/">Part 3, how MARC removes tokens</a>, <a href="../part4/">Part 4, opening the model</a>.</em></p>
+
+<p>Compressing the visual tokens of a video model from about 670 to 120 costs <strong>9.7 accuracy
+points</strong> on a temporal-reasoning benchmark. That is the honest headline, and it is also the least
+useful sentence in this post, because the damage is nothing like evenly spread. Questions about what is
+happening in a clip survive almost intact. Questions about what happened <em>first</em> lose two thirds
+of everything the video was contributing.</p>
+
+<p>This post is the measurement: 1,580 questions, every compression ratio from 1x to 32x, with the
+controls that make the numbers mean something.</p>
+
+<h2>What was measured</h2>
+
+<p>Qwen2.5-VL-3B, on the multiple-choice half of TempCompass: 1,580 questions over 410 short videos,
+labelled by what they test — action, attribute change, direction, order, speed. The settings are the ones
+the MARC paper uses: 1 frame per second, at most 64 frames, at most 128 tokens' worth of pixels per frame.
+Decoding is plain greedy. The sweep produced 50,560 rows.</p>
+
+<p>Compression is the training-free merge from <a href="../part3/">Part 3</a>: repeatedly average the two
+most similar neighbouring frames until the budget is met. No retrieval, no training, nothing learned.</p>
+
+<p>Two checks ran before any of this counted as a measurement.</p>
+
+<p><strong>The pipeline is faithful.</strong> Every question was answered twice at 1x: once through the
+model's own untouched pipeline, and once through the hand-built pipeline from
+<a href="../part4/">Part 4</a> with nothing merged. They produced identical text on <strong>1,580 of
+1,580</strong> questions. Without that, a compressed number could be measuring a bug.</p>
+
+<p><strong>The inputs match the paper's.</strong> Mean visual tokens per question: 672.6 uncompressed and
+120.0 compressed, against the paper's own reported 668.84 and 120. The model is being fed the same thing.</p>
+
+<h2>The curve</h2>
+
+<p>Accuracy against compression ratio, one line per category:</p>
+
+<figure><img src="img/f1.png" alt="Accuracy against compression ratio for five categories: order falls from 63 to 40, action stays near 91" width="794" height="488"><figcaption>Each line is a question category. The dashed line is the overall average.</figcaption></figure>
+
+<p>Read the spread, not the dashed line. The dashed line is the overall average and it falls 9.7 points,
+which describes none of the five categories underneath it:</p>
+
+<figure><img src="img/t1.png" alt="Per-category accuracy uncompressed and at one slice, with 95% intervals" width="794" height="307"></figure>
+
+<p><em>Square brackets are 95% intervals from resampling the questions 2,000 times. An interval that
+stays below zero is a real loss; one that crosses zero is not something to claim.</em></p>
+
+<p>Order and attribute change lose about twenty points each, with intervals nowhere near zero. Action loses
+five. Direction and speed show no loss worth claiming. This is exactly what the mechanism predicts:
+averaging frames together preserves what the scene looks like and destroys when things happened.</p>
+
+<h2>How much was there to lose?</h2>
+
+<p>A category that does not drop under compression has two possible explanations, and they are opposite.
+Either the model is robust there, or it was never using the video in the first place. The way to tell them
+apart is to ask all 1,580 questions again with <strong>no video at all</strong>.</p>
+
+<p>That is not a score of zero. A language model can rule out silly options and lean on what usually
+happens in the world. Blind, this model scores 40.4%. So every accuracy figure in this post sits on top of
+a 40-point floor that has nothing to do with seeing anything.</p>
+
+<figure><img src="img/f2.png" alt="For each category a bar from the no-video score to the uncompressed score, with a diamond where one slice lands" width="794" height="414"></figure>
+
+<p>The bar is what the video contributes: the distance from the blind score to the uncompressed score.
+The diamond is where compression lands.</p>
+
+<figure><img src="img/t2.png" alt="Per-category blind score, how much the video adds, and the share surviving compression" width="794" height="307"></figure>
+
+<p>Now the table says something the first one could not. <strong>Order keeps 18% of what the video gave
+it.</strong> Compression does not dent that category, it removes most of it.</p>
+
+<p>And <strong>direction was never working</strong>. With the video the model scores 37.9; without it,
+37.0. Looking at the clip is worth one point. It appeared "robust to compression" only because there was
+nothing there to damage. Any report that lists direction as unharmed, without this control, is misleading
+its readers by accident.</p>
+
+<p>Speed is the one I did not predict. The video adds about ten points and almost all of them survive
+being averaged into a single frame. Judging speed from one blurred composite should not work, so the model
+is probably reading something frame-local — motion blur, most likely — rather than tracking anything over
+time. That is a hypothesis, not a result.</p>
+
+<h2>Does merging beat just dropping frames?</h2>
+
+<p>Merging is the clever option. The obvious alternative is to keep a few evenly spaced frames and throw
+the rest away. Both hit the same token budget, so the comparison is fair, and it was run on the same
+questions at every ratio.</p>
+
+<p>The answer is no, or at least not detectably. Paired across questions, every interval contains zero.
+At one slice it is 52.7 against 52.9. There is a hint of a trade — merging looked slightly better on
+action (+2.7, interval [&minus;0.3, +5.6]), dropping better on order (&minus;5.3, [&minus;9.8, &minus;0.7]
+at 8x) — which would make sense, since averaging keeps appearance and blurs sequence. It is not strong
+enough to claim.</p>
+
+<p>Something similar happened with the open question from <a href="../part3/">Part 3</a>: the paper never
+says what timestamp a merged frame should carry. Three defensible rules were run across the whole sweep.
+The largest gap between them, at any ratio, is 0.6 points. On this benchmark the unstated choice does not
+matter — which is itself worth knowing, and could only be established by running it.</p>
+
+<h2>What the saving buys</h2>
+
+<figure><img src="img/f4.png" alt="Visual tokens, prefill time, decode time and peak memory, uncompressed against one slice" width="794" height="147"><figcaption>One video at a time on an L4. Prefill excludes the vision tower, which compression does not touch.</figcaption></figure>
+
+<p>Prefill falls 60%; decoding does not move, because it depends on the length of the answer, not the
+length of the video. Total generation time falls about 16%, close to the 15.9% the paper reports for its
+own 64-frame setting. Memory barely moves at one video at a time, because the model's weights dominate and
+the per-token costs are small — the savings that look dramatic in a paper come from large batches.</p>
+
+<p>One caveat the figures hide: the vision tower still encodes every frame. Compression happens after it.
+The numbers above are the language model's share only, so end to end the saving is smaller.</p>
+
+<p>And a detail about this benchmark worth knowing before quoting "32x": these clips are short. The median
+is 5 temporal slices, so the most compression physically available is about 5.6x. The curve flattens after
+8x because every clip has already bottomed out at a single slice. A 32x reduction needs roughly a minute
+of video.</p>
+
+<h2>A warning about benchmark numbers</h2>
+
+<p>Partway through this work, a comparison stopped making sense. The paper reports 38.05 for this exact
+model on this exact benchmark. The harness kept producing 62.4.</p>
+
+<p>The gap is not the model. It is everything around the model. Here is the same checkpoint, the same
+1,580 questions, scored six ways:</p>
+
+<figure><img src="img/f3.png" alt="The same model on the same questions scoring between 14.5 and 62.4 depending on prompt, scorer and one decoding flag" width="794" height="351"></figure>
+
+<p>Three knobs produce that spread, none of them to do with video understanding:</p>
+
+<ul>
+<li><strong>The prompt.</strong> The paper's prompt asks the model to reason at length inside
+<code>&lt;think&gt;</code> tags and put a letter in <code>&lt;answer&gt;</code> tags. Asking a 3B model to
+think deeply costs it six points even when scored generously. Among answers where it ignored the
+instruction and just gave the letter, accuracy was 66%; where it complied and reasoned, 48%.</li>
+<li><strong>The scorer.</strong> This model produces the tags on only 59% of answers. A scorer that
+accepts only tagged answers discards the other 41% — which were right about equally often. That one
+decision is the whole distance from 33.9 to 56.1.</li>
+<li><strong>One decoding flag.</strong> The model ships with a repetition penalty of 1.05. Running at 1.0
+instead left 13% of answers looping until the token limit rather than 4%, and moved the strict score by
+19 points. No paper mentions this setting.</li>
+</ul>
+
+<p>The sharpest illustration: under strict scoring, compression appears to <em>improve</em> accuracy, from
+33.9 to 41.3, with no training whatsoever. It does nothing of the sort. Compression raised the rate of
+properly formatted answers from 59% to 82% — a shorter visual context seems to make this model follow
+instructions more reliably — so a tags-only scorer rewards it for being easier to parse. The scorer
+reverses the sign of the result.</p>
+
+<p>The reassuring part: the actual finding does not care. Measured with the paper's prompt instead of a
+direct question, the cost of compression is 8.9 points overall and 22.2 on order, against 9.7 and 22.7
+with the direct prompt. Two prompts, two scorers, the same answer.</p>
+
+<h2>What this does and does not show</h2>
+
+<p>It shows that training-free token compression has a specific, measurable, reproducible cost, that the
+cost is concentrated in temporal questions, and that a single average hides it completely. It shows that a
+blind baseline is not optional: without one, "no loss" and "nothing to lose" are indistinguishable.</p>
+
+<p>It does not show that these numbers transfer. One model, 3B parameters. One benchmark, one of its four
+task formats, with clips too short to reach the compression ratios the method is designed for. No
+retrieval stage and no training stage, so this is not a reproduction of anyone's published system — it is
+a measurement of the compression step alone.</p>
+
+<p>Everything here is reproducible with two commands, a GPU and a few hours. The harness writes every raw
+model answer alongside every verdict, so any grading decision in this post can be re-litigated without
+re-running anything.</p>
+
+<h2>What comes next</h2>
+
+<p>Compression costs accuracy; that is settled. The paper's response is to train the model afterwards with
+reinforcement learning to win it back. Whether that recovers the temporal questions specifically, or
+mostly teaches the model to answer in the expected format, is the subject of the next post.</p>
+
+</article>
+</body>
+</html>
