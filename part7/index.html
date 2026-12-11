@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Three papers, three ideas of waste: what to keep in a video memory</title>
+<meta name="description" content="Three video-efficiency papers define waste three different ways. What each would do on a fixed site camera, and why a video memory should be designed from the queries backwards. Part 7 of a series.">
+<style>
+body{font:18px/1.6 Georgia,serif;color:#1a1a1a;background:#fff;margin:0}
+article{max-width:700px;margin:0 auto;padding:40px 18px 80px}
+h1{font:700 34px/1.2 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+h2{font:700 24px/1.25 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:44px}
+h3{font:700 19px/1.3 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin-top:32px}
+pre{font:13.5px/1.55 Menlo,Consolas,monospace;background:#f4f4f4;padding:14px;border-radius:6px;overflow-x:auto}
+code{font:0.88em Menlo,Consolas,monospace;background:#f4f4f4;padding:1px 4px;border-radius:3px}
+figure{margin:28px 0}img{max-width:100%;height:auto;display:block}
+figcaption{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#666;margin-top:8px;text-align:center}
+blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;font-style:italic}
+.sub{font-size:21px;color:#555}
+</style>
+</head>
+<body>
+<article>
+<h1>Three papers, three ideas of waste: what to keep in a video memory</h1>
+<p class="sub">MARC, FOCUS and O-MARC each decide what part of a video can be thrown away, and they disagree. Putting them side by side changed what I am building first.</p>
+<p><em>A series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <a href="../part5/">Part 5, what compression costs</a> · <a href="../part6/">Part 6, training afterwards</a> · <strong>Part 7, three ideas of waste</strong>. The harness is at <a href="https://github.com/jalaj-mistiai/vtoken-compress">github.com/jalaj-mistiai/vtoken-compress</a>.</em></p>
+<p>Six posts in, this series has measured one compression method closely. The method was never the
+point. The point is what I want to build next: a memory for an industrial site, where cameras write
+all day and people ask questions about last Tuesday.</p>
+<p>Before writing any of it I read two more papers, and something useful fell out. All three are answers
+to the same question &mdash; <em>what in a video is waste?</em> &mdash; and they give three different
+answers. This post puts the three side by side, works out what each would do to a fixed site camera,
+and explains why reading them changed what I am building first.</p>
+
+<h2>MARC: redundancy is waste</h2>
+<p>This is the one the series has covered. <a href="../part3/">MARC</a> looks at the visual tokens
+inside a single call and merges the ones that resemble their neighbours. A clip that would cost about
+670 tokens goes in as 120. The call gets cheaper; the number of calls does not change.</p>
+<p><a href="../part5/">Part 5</a> measured the price: 9.7 points overall on 1,580 questions, but 22.7
+on questions about the order of events and 18.9 on questions about something changing. Keep those two
+categories in mind. They come back.</p>
+
+<h2>FOCUS: most moments are waste</h2>
+<p><a href="https://arxiv.org/abs/2611.01438">FOCUS</a> starts from the other side. It never removes a
+token. Its claim is that most of the time nothing is happening, so the model should not be called.</p>
+<figure><img src="img/fig01.png" alt="Total cost equals number of model calls times cost per call. FOCUS cuts the calls, MARC cuts the cost per call." width="720" height="253"><figcaption>The two methods cut different factors of the same product.</figcaption></figure>
+<p>A small vision encoder watches every frame. It compares each patch with the same patch in the
+previous frame, turns that into a dissimilarity (one minus the cosine similarity), and averages over
+the frame. If the average passes 0.4, the next 32 frames are captured as a burst and sent to the big
+model in one call. Otherwise the frame is dropped.</p>
+<figure><img src="img/fig02.png" alt="Timeline: long stretches of skipped frames, with bursts of 32 frames captured when the dissimilarity score crosses the threshold." width="720" height="209"><figcaption>Watch, capture, watch. During a burst the gate is not consulted at all.</figcaption></figure>
+<p>On EgoSchema, with a Qwen3-VL-8B backbone, the paper reports 74.8% accuracy from 25.4 calls per
+clip against 74.6% from 55 calls for uniform sampling. Same accuracy, under half the calls.</p>
+
+<h3>A ball rolls past</h3>
+<p>The gate is easiest to understand on a toy. Take a 3&times;3 grid of patches and a static room where
+a ball moves one square to the right between two frames:</p>
+<pre>per-patch dissimilarity, frame B against frame A
+
+  .01  .02  .01      wall, unchanged
+  .62  .58  .02      the ball left here, arrived here
+  .02  .01  .02      floor, unchanged
+
+average over 9 patches = 0.15      threshold = 0.4      -> frame skipped</pre>
+<p>Two patches changed a great deal and the frame is still thrown away, because averaging over the whole
+grid dilutes anything local. Two things follow from the design:</p>
+<ul>
+<li><strong>The gate fires on scene-level change, not object-level motion.</strong> A cut or a camera
+turn changes most patches at once. A person walking through, or a hand reaching for a tool, changes a
+few.</li>
+<li><strong>It cannot see drift.</strong> The reference is always the previous frame, so a slow pan
+never crosses the threshold even after the scene has changed completely.</li>
+</ul>
+<p>Neither is listed in the paper as a limitation, and I have not tested either. But the benchmarks are
+egocentric: the camera is on someone's head, and the head turns every few seconds, which wakes the gate
+for free. A fixed camera on a loading bay is the opposite case. The scene never changes and the only
+thing that moves is the thing you care about.</p>
+
+<h3>The part the paper is named after</h3>
+<p>Inside a burst, FOCUS builds a map of which patches moved, multiplies it by where the model attended
+during the previous burst, and uses the result to scale the value vectors of the vision tokens: up by
+1.05 where both agree, down by 0.96 elsewhere. The scale is applied at every decoding step and it
+compounds.</p>
+<figure><img src="img/fig03.png" alt="Log-scale chart: a factor of 1.05 compounds to about 131 times over 100 decoding steps, and 0.96 decays to about 0.017." width="720" height="237"><figcaption>A 5% nudge per step is not a 5% nudge. The paper reports both end values itself.</figcaption></figure>
+<p>So the strength of the method depends on how long the answer is, and that dependence is not swept.
+The measured benefit of the whole feedback loop is 1.2 points (73.6% with the gate alone, 74.8% with
+feedback) on 500 videos, with no interval reported.</p>
+<p>One more thing, in the spirit of <a href="../part6/">Part 6</a>'s checklist. The efficiency metric
+counts only the big model's time. The gating encoder costs about 34 ms per frame and runs on every
+frame; at the 6 frames per second the paper uses for EgoSchema that is roughly 0.2 seconds of gating
+per second of video, set against a reported model cost of 0.57 on the captioning benchmark. Those two
+figures come from different tables, so read the ratio as an order of magnitude. The pattern is the
+familiar one: the cheap model that decides what the expensive model sees is not in the budget.</p>
+
+<h2>O-MARC: typicality is waste</h2>
+<p><a href="https://arxiv.org/abs/2605.26584">O-MARC</a> is from the group that wrote MARC, extended to
+audio and video together. Its compressor works in three steps.</p>
+<ol>
+<li><strong>Choose frames by the question.</strong> Each frame is averaged into one vector and scored
+against the question's embedding. The best-scoring frames are kept.</li>
+<li><strong>Inside a kept frame, keep the odd tokens.</strong> Each token is scored by how far it sits
+from the frame's own average. Far is kept, near is dropped, and one summary token is written back so
+the gist of what was dropped survives.</li>
+<li><strong>Let the audio follow the video.</strong> The audio budget is shared out in proportion to
+how much visual content each moment kept.</li>
+</ol>
+<figure><img src="img/fig04.png" alt="Tokens of one frame in embedding space. Those close to the frame mean are dropped; the outliers are kept." width="720" height="258"><figcaption>Background repeats across every patch. A token that disagrees with its own frame is the one carrying evidence.</figcaption></figure>
+<p>Set that beside MARC. MARC merges tokens that are <em>similar</em> to each other. O-MARC keeps
+tokens that are <em>dissimilar</em> to their frame. One says redundancy is waste and folds it up; the
+other says typicality is waste and throws it away. Both are reasonable, they come from the same lab,
+and as far as I can find they have not been compared under one scorer.</p>
+<p>The default keeps 30% of the tokens, about 3.3&times;. That is a long way from the 32&times; that
+headlines the first paper, and close to what Part 5 found was reachable in practice.</p>
+
+<h3>The reward term moved</h3>
+<p>Part 6 argued that MARC's extra reward could cancel: it is added to the reward before the group is
+standardised, and standardising removes anything constant across a class of answers. In O-MARC the
+corresponding term is applied <em>after</em> standardising, and it differs for every sample.</p>
+<figure><img src="img/fig05.png" alt="MARC adds its bonus to the reward before standardising. O-MARC adds a per-sample term to the advantage after standardising." width="720" height="253"><figcaption>Left: the placement Part 6 questioned. Right: the placement in the follow-up paper.</figcaption></figure>
+<p>The paper does not say why it moved, and the weight on the new term is not reported. But the
+placement that could cancel is gone.</p>
+<p>What is still missing is the control. Averaged over four benchmarks on the 3B model: full tokens
+44.1, compression alone 42.8, compression plus training 45.8. There is no row for full tokens plus the
+same training, so the table cannot separate <em>training repairs the damage</em> from <em>training
+helps anyway</em>.</p>
+
+<h2>Side by side</h2>
+<figure><img src="img/fig06.png" alt="Table comparing MARC, FOCUS and O-MARC: what each treats as waste, what it cuts, whether tokens are removed, whether it needs the question first, training, and what its cost figure leaves out." width="720" height="464"><figcaption>Three methods, three definitions of waste.</figcaption></figure>
+<h2>What a memory changes</h2>
+<p>Every one of these papers evaluates the same way: here is a video, here is a question, answer it now.
+A memory does not work like that. It is <strong>written before the question exists</strong>. Whatever
+is discarded at write time is gone for every question anyone asks later.</p>
+<p>Read the table again with that in mind.</p>
+<ul>
+<li><strong>O-MARC</strong> picks frames by the question. At write time there is no question.</li>
+<li><strong>FOCUS</strong> keeps what follows a scene change. On a fixed camera the scene does not
+change, and the events that matter are local.</li>
+<li><strong>MARC</strong> needs neither, but what it gives up first is order and change over time
+&mdash; which is most of what an operator asks about a site. <em>What happened before the alarm? Did
+the gate stay open?</em></li>
+</ul>
+<p>None of this makes the papers wrong. Each one bakes in an assumption about what will be asked, and
+the assumption is invisible until you try to build the thing that gets asked. So the first design
+input for a memory is not a compression method. It is the questions.</p>
+
+<h2>The queries are the specification</h2>
+<p>My instinct was to start with the index: pick an embedding, pick a clip length, define the record
+that gets stored. Every one of those is a guess until there is something to score it against.</p>
+<figure><img src="img/fig07.png" alt="Two flows. Index first: guess the schema, build, write queries, discover the schema cannot answer them, re-index. Queries first: write queries, derive the schema, build once." width="720" height="329"><figcaption>The same four boxes in a different order.</figcaption></figure>
+<p>Four questions a site operator might ask, and what each one forces:</p>
+<figure><img src="img/fig08.png" alt="Table of four example queries, what the memory must store to answer each, and which design each rules out." width="720" height="335"><figcaption>Four queries, four different demands on what gets written.</figcaption></figure>
+<p>The second row is the one that saves the most time. Text embeddings are poor at <em>without</em>.
+If a real share of the questions contain negation or counting, then captions plus vector search will
+not carry the product alone, and it is far cheaper to learn that from a list of questions than from a
+finished index.</p>
+
+<h2>What I am doing first</h2>
+<p>Fifty queries with labelled answers, before any indexing code.</p>
+<p>Thirty-five come from <a href="https://arxiv.org/abs/2309.13925">UCA</a>, a public annotation of the
+UCF-Crime surveillance set: 1,854 fixed-camera videos and 23,542 sentence descriptions with start and
+end times. The ground truth is public, so retrieval can be scored immediately and anyone can reproduce
+it. The footage is streets and shops, not industry, which I am accepting for now in exchange for
+labels I did not write myself.</p>
+<p>The other fifteen I am writing by hand, in the four shapes above. A dataset cannot supply them:
+its sentences are annotators describing what they saw, and what an operator asks is rarely a
+description of what is on screen.</p>
+<p>Then the same clips go through four retrieval systems &mdash; two self-hosted ones that caption each
+clip with an open model and embed the text, two managed ones that embed the video directly &mdash; and
+each is scored on recall at 5, cost per indexed minute and latency per clip. One table. The index gets
+designed after that table, not before it.</p>
+
+<h2>Check yourself</h2>
+<ol>
+<li>FOCUS removes no tokens. Where does its saving come from?</li>
+<li>In the ball example two patches changed sharply. Why was the frame skipped?</li>
+<li>Why can a memory not use O-MARC's frame selection when it writes?</li>
+</ol>
+<h3>Answers</h3>
+<ol>
+<li>From calling the big model less often. The gate drops frames that look like the previous one; the
+focus map and the feedback loop exist to protect accuracy, not to save compute.</li>
+<li>The gate averages dissimilarity over every patch. Two high values among nine give 0.15, well under
+the 0.4 threshold.</li>
+<li>That selection scores frames against the question, and at write time the question has not been
+asked yet. It can only be applied later, to whatever was kept.</li>
+</ol>
+</article>
+</body>
+</html>

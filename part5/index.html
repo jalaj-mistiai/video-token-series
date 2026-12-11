@@ -23,7 +23,7 @@ blockquote{border-left:3px solid #1a1a1a;margin:24px 0;padding:2px 0 2px 18px;fo
 <article>
 <h1>What video token compression actually costs</h1>
 <p class="sub">Squeezing a video from 670 visual tokens to 120 costs about 10 accuracy points on average. The average is the wrong number to look at: one category loses 22 points, another loses nothing because it never worked in the first place.</p>
-<p><em>A six-part series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <strong>Part 5, what compression costs</strong> · <a href="../part6/">Part 6, training afterwards</a>. Every number here comes from one open-source harness: <a href="https://github.com/jalaj-mistiai/vtoken-compress">github.com/jalaj-mistiai/vtoken-compress</a>.</em></p>
+<p><em>A series on video token compression: <a href="../part1/">Part 1, video token math</a> · <a href="../part2/">Part 2, what video tokens cost</a> · <a href="../part3/">Part 3, how MARC removes tokens</a> · <a href="../part4/">Part 4, opening the model</a> · <strong>Part 5, what compression costs</strong> · <a href="../part6/">Part 6, training afterwards</a> · <a href="../part7/">Part 7, three ideas of waste</a>. Every number here comes from one open-source harness: <a href="https://github.com/jalaj-mistiai/vtoken-compress">github.com/jalaj-mistiai/vtoken-compress</a>.</em></p>
 
 <p>Compressing the visual tokens of a video model from about 670 to 120 costs <strong>9.7 accuracy
 points</strong> on a temporal-reasoning benchmark. That is the honest headline, and it is also the least
